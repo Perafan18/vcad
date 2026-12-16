@@ -127,6 +127,9 @@ pub fn value_to_document_in(
 
     // A declared board is built last, so placements and pours may appear
     // before or after the parts and nets they refer to.
+    if ctx.board.is_none() && !ctx.cutouts.is_empty() {
+        return Err("EcadCutoutCircle requires an EcadBoard".into());
+    }
     if let Some(mut spec) = ctx.board.take() {
         // an authored outline (EcadOutlinePt, in order) replaces EcadBoard's rectangle
         if ctx.outline.len() >= 3 {
@@ -157,6 +160,7 @@ pub fn value_to_document_in(
             .as_ref()
             .ok_or_else(|| "EcadBoard needs a schematic (EcadSymbol / EcadConn)".to_string())?;
         let mut pcb = vcad_ecad_symbols::kicad_board::board_from_sheet(sheet, &ctx.places, &spec)?;
+        pcb.outline.cutouts.append(&mut ctx.cutouts);
         for v in &ctx.fixed_vias {
             if !pcb.nets.iter().any(|n| n.name == v.net) {
                 return Err(format!(
@@ -655,6 +659,7 @@ fn is_ecad_tag(tag: &str) -> bool {
             | "EcadArt"
             | "EcadPourRect"
             | "EcadOutlinePt"
+            | "EcadCutoutCircle"
             | "EcadClass"
             | "EcadInClass"
             | "EcadWire"
@@ -832,6 +837,25 @@ fn convert_ecad_value(ctx: &mut ConvertCtx, value: &Value) -> Result<(), String>
                 ctx.f64_val(&fields[0])?,
                 ctx.f64_val(&fields[1])?,
             ));
+        }
+        // [EcadCutoutCircle x y diameter]. BoardOutline stores open rings.
+        "EcadCutoutCircle" => {
+            assert_fields(tag, fields, 3)?;
+            let x = ctx.f64_val(&fields[0])?;
+            let y = ctx.f64_val(&fields[1])?;
+            let d = ctx.f64_val(&fields[2])?;
+            if !x.is_finite() || !y.is_finite() || !d.is_finite() || d <= 0.0 {
+                return Err(
+                    "EcadCutoutCircle needs a finite center and positive finite diameter".into(),
+                );
+            }
+            let ring = (0..64)
+                .map(|i| {
+                    let angle = -std::f64::consts::TAU * i as f64 / 64.0;
+                    Vec2::new(x + 0.5 * d * angle.cos(), y + 0.5 * d * angle.sin())
+                })
+                .collect();
+            ctx.cutouts.push(ring);
         }
         // [EcadPlace ref x y rotation] - where a schematic part's footprint goes
         // [EcadPlaceBack ref x y rotation] - the same, on the back side (KiCad's flip)
@@ -1156,6 +1180,8 @@ struct ConvertCtx {
     places: Vec<vcad_ecad_symbols::kicad_board::Placement>,
     /// `EcadOutlinePt` points, in source order: the board outline when present.
     outline: Vec<Vec2>,
+    /// Interior contours, one ring per non-plated cutout.
+    cutouts: Vec<Vec<Vec2>>,
     /// `EcadPour` (net, layer) pairs.
     pours: Vec<(String, ecad::PcbLayer)>,
     /// `EcadPourRect` regions.
@@ -1188,6 +1214,7 @@ impl ConvertCtx {
             sheet_chains: HashMap::new(),
             board: None,
             outline: Vec::new(),
+            cutouts: Vec::new(),
             places: Vec::new(),
             pours: Vec::new(),
             pour_regions: Vec::new(),

@@ -735,6 +735,59 @@ fn check_pad_clearance(
         }
     }
 
+    // A narrow trace attached to a wider annulus can clear a pad even
+    // though the via itself does not. Check the annulus independently.
+    for via in &pcb.vias {
+        let disc = CopperGeom::Disc {
+            center: via.position,
+            r: via.diameter / 2.0,
+        };
+        let span = copper_layer_span(via.start_layer, via.end_layer);
+        let local = in_scope(region, |r| r.hits_geom(&disc));
+        let via_gap = net_clearance
+            .get(&via.net)
+            .copied()
+            .unwrap_or(default_clearance);
+        for pad in &boxes {
+            if via.net == pad.net || (!local && !in_scope(region, |r| r.hits_geom(&pad.geom))) {
+                continue;
+            }
+            let required = via_gap.max(
+                net_clearance
+                    .get(pad.net)
+                    .copied()
+                    .unwrap_or(default_clearance),
+            );
+            if !pad.layers.iter().any(|&l| single_layer_mask(l) & span != 0) {
+                continue;
+            }
+            let actual = disc.distance_to(&pad.geom);
+            if actual >= required - 1e-6 {
+                continue;
+            }
+            let pos = Vec2::new(
+                (via.position.x + pad.center.x) / 2.,
+                (via.position.y + pad.center.y) / 2.,
+            );
+            if net_ties.exempt(&via.net, pad.net, pos) {
+                continue;
+            }
+            violations.push(DrcViolation {
+                rule: DrcRuleType::Clearance,
+                severity: DrcSeverity::Error,
+                position: pos,
+                actual,
+                required,
+                generated: pad.generated,
+                provenance: DrcProvenance::Routing,
+                message: format!(
+                    "Clearance violation: via net '{}' to pad {}.{} net '{}': {:.3}mm < {:.3}mm",
+                    via.net, pad.fp_ref, pad.number, pad.net, actual, required
+                ),
+            });
+        }
+    }
+
     // Scoped runs: a pad pair is a subject when either pad is in the region.
     let in_region: Vec<bool> = boxes
         .iter()
@@ -1015,14 +1068,33 @@ fn check_min_drill(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Vec<D
     }
 }
 
-/// Check that all copper elements maintain edge clearance.
+/// Check routed segments and vias against the board perimeter and interior voids.
 fn check_edge_clearance(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut Vec<DrcViolation>) {
     let edge_clearance = pcb.rules.edge_clearance;
     let outline = &pcb.outline.vertices;
 
-    if outline.is_empty() {
+    if outline.len() < 3 {
         return;
     }
+
+    // Same closed-ring geometry and bounding-box pruning as a filled pour.
+    // A segment starting on the board can leave it only by crossing an edge.
+    // Check containment as well: copper entirely inside a void can be far
+    // from every edge. Keep the required distance inclusive at the threshold.
+    let holes = PourRings::new(
+        pcb.outline
+            .cutouts
+            .iter()
+            .filter(|r| r.len() >= 3)
+            .cloned()
+            .collect(),
+    );
+    let on_board = |p: Vec2| {
+        point_in_polygon(p, outline)
+            && !holes.rings.iter().zip(&holes.bboxes).any(|(ring, bb)| {
+                PourRings::bbox_dist_point(bb, p) == 0.0 && point_in_polygon(p, ring)
+            })
+    };
 
     // Check traces against board edges
     for trace in &pcb.traces {
@@ -1035,26 +1107,29 @@ fn check_edge_clearance(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut 
             (trace.start.x + trace.end.x) / 2.0,
             (trace.start.y + trace.end.y) / 2.0,
         );
-        // Check start and end points
-        for point in [&trace.start, &trace.end] {
-            let dist = min_distance_to_polygon(point, outline);
-            let effective_dist = dist - trace.width / 2.0;
-            if effective_dist < edge_clearance - 1e-6 {
-                violations.push(DrcViolation {
-                    rule: DrcRuleType::EdgeClearance,
-                    severity: DrcSeverity::Error,
-                    position: mid,
-                    message: format!(
-                        "Trace net '{}' edge clearance {:.3}mm < {:.3}mm",
-                        trace.net, effective_dist, edge_clearance
-                    ),
-                    actual: effective_dist,
-                    required: edge_clearance,
-                    provenance: DrcProvenance::Routing,
-                    generated: false,
-                });
-                break; // one violation per trace
-            }
+        let radius = trace.width / 2.0;
+        let dist = if on_board(trace.start) {
+            min_dist_segment_to_polygon_edges(trace.start, trace.end, outline).min(
+                min_dist_segment_to_pour(trace.start, trace.end, &holes, edge_clearance + radius),
+            )
+        } else {
+            0.0
+        };
+        let effective_dist = dist - radius;
+        if effective_dist < edge_clearance - 1e-6 {
+            violations.push(DrcViolation {
+                rule: DrcRuleType::EdgeClearance,
+                severity: DrcSeverity::Error,
+                position: mid,
+                message: format!(
+                    "Trace net '{}' edge clearance {:.3}mm < {:.3}mm",
+                    trace.net, effective_dist, edge_clearance
+                ),
+                actual: effective_dist,
+                required: edge_clearance,
+                provenance: DrcProvenance::Routing,
+                generated: false,
+            });
         }
     }
 
@@ -1063,7 +1138,15 @@ fn check_edge_clearance(pcb: &Pcb, region: Option<&DrcRegion>, violations: &mut 
         if !in_scope(region, |r| r.hits_point(via.position, via.diameter / 2.0)) {
             continue;
         }
-        let dist = min_distance_to_polygon(&via.position, outline);
+        let dist = if on_board(via.position) {
+            min_distance_to_polygon(&via.position, outline).min(min_dist_point_to_pour(
+                via.position,
+                &holes,
+                edge_clearance + via.diameter / 2.0,
+            ))
+        } else {
+            0.0
+        };
         let effective_dist = dist - via.diameter / 2.0;
         if effective_dist < edge_clearance - 1e-6 {
             violations.push(DrcViolation {
@@ -2893,6 +2976,75 @@ pub fn prune_spur_copper(pcb: &mut Pcb) -> (usize, usize) {
     )
 }
 
+/// Identify vias touching fewer than two layers of their own named net.
+/// Unlike the spur mask, two contacts on one layer still count as one.
+/// Indices are into the current board. This is not permission to remove
+/// thermal vias, test points, or any other deliberately retained holes.
+pub fn single_layer_vias(pcb: &Pcb) -> Vec<usize> {
+    let (nodes, _, contacts) = build_connectivity_with_contacts(pcb);
+    let mut masks = vec![0u32; pcb.vias.len()];
+    for c in contacts {
+        for (i, j) in [(c.i, c.j), (c.j, c.i)] {
+            if let Some(k) = i.checked_sub(pcb.traces.len()).filter(|&k| k < masks.len()) {
+                if nodes[i].net == nodes[j].net {
+                    masks[k] |= nodes[i].layers & nodes[j].layers;
+                }
+            }
+        }
+    }
+    masks
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, layers)| {
+            (!pcb.vias[i].net.is_empty() && layers.count_ones() < 2).then_some(i)
+        })
+        .collect()
+}
+
+/// Opt-in cleanup for routed, straight, zone-free boards. Only approved vias
+/// may be removed. Reject any individual deletion that breaks continuity.
+/// A trace is removed only if its capsule fits completely in a wider trace.
+pub fn prune_redundant_copper(
+    pcb: &mut Pcb,
+    approve: impl Fn(&vcad_ir::ecad::Via) -> bool,
+) -> (usize, usize) {
+    if !pcb.zones.is_empty() || !pcb.trace_arcs.is_empty() || !pcb.net_ties.is_empty() {
+        return (0, 0);
+    }
+    let sizes = (pcb.traces.len(), pcb.vias.len());
+    for i in (0..pcb.traces.len()).rev() {
+        let a = &pcb.traces[i];
+        if a.net.is_empty() {
+            continue;
+        }
+        if pcb.traces.iter().any(|b| {
+            b.net == a.net
+                && b.layer == a.layer
+                && b.width > a.width
+                && [a.start, a.end].iter().all(|p| {
+                    point_to_segment_distance(p, &b.start, &b.end) <= (b.width - a.width) / 2.0
+                })
+        }) {
+            pcb.traces.remove(i);
+        }
+    }
+    for i in single_layer_vias(pcb).into_iter().rev() {
+        let v = &pcb.vias[i];
+        if !approve(v) {
+            continue;
+        }
+        let net = v.net.clone();
+        let mut trial = pcb.clone();
+        trial.vias.remove(i);
+        if net_islands(&trial, std::slice::from_ref(&net)).get(&net) == Some(&1)
+            && check_drc(&trial).is_empty()
+        {
+            *pcb = trial;
+        }
+    }
+    (sizes.0 - pcb.traces.len(), sizes.1 - pcb.vias.len())
+}
+
 /// A direct geometric touch between two connectivity nodes — one edge of the
 /// contact graph — with the approximate location where the copper meets.
 /// Cross-net edges are the candidate shorts (each judged against the net-tie
@@ -3940,6 +4092,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn via_layer_count_is_not_contact_count() {
+        let mut b = clean_pcb();
+        let mut t = b.traces[0].clone();
+        t.start = b.vias[0].position;
+        t.end = Vec2::new(52., 40.);
+        b.traces = vec![t.clone(), t.clone()];
+        assert_eq!(single_layer_vias(&b), vec![0]);
+        assert_eq!(prune_redundant_copper(&mut b, |_| false), (0, 0));
+        b.traces[1].layer = PcbLayer::BCu;
+        assert!(single_layer_vias(&b).is_empty());
+    }
+
+    #[test]
+    fn contained_stub_requires_same_layer_and_net() {
+        let mut b = clean_pcb();
+        b.traces.truncate(1);
+        b.traces[0].width = 1.;
+        let mut stub = b.traces[0].clone();
+        stub.width = 0.15;
+        b.traces.push(stub.clone());
+        stub.layer = PcbLayer::BCu;
+        b.traces.push(stub);
+        assert_eq!(prune_redundant_copper(&mut b, |_| false), (1, 0));
+        assert_eq!(prune_redundant_copper(&mut b, |_| false), (0, 0));
+    }
+
     /// A foreign-net through-via passing through an inner-layer plane must NOT
     /// be flagged as a short at ANY clearance — including the degenerate
     /// near-zero anti-pad where the polygonized clearance hole would vanish.
@@ -4398,6 +4577,80 @@ mod tests {
     }
 
     #[test]
+    fn edge_clearance_checks_trace_interior_and_cutout_margin() {
+        let mut pcb = clean_pcb();
+        let square = |y| {
+            vec![
+                Vec2::new(31., y),
+                Vec2::new(39., y),
+                Vec2::new(39., y + 2.),
+                Vec2::new(31., y + 2.),
+            ]
+        };
+        // Both endpoints of the 20..50 mm trace are well clear.
+        pcb.outline.cutouts.push(square(39.));
+        let edge_count = |p: &Pcb| {
+            check_drc(p)
+                .iter()
+                .filter(|v| v.rule == DrcRuleType::EdgeClearance)
+                .count()
+        };
+        assert_eq!(edge_count(&pcb), 1);
+        assert!(
+            check_drc_in_region(&pcb, Vec2::new(33., 39.), Vec2::new(37., 41.))
+                .iter()
+                .any(|v| v.rule == DrcRuleType::EdgeClearance)
+        );
+        pcb.outline.cutouts[0] = square(40.62);
+        assert_eq!(edge_count(&pcb), 1);
+        pcb.outline.cutouts[0] = square(40.625); // .125 radius + .50 clearance
+        assert_eq!(edge_count(&pcb), 0);
+    }
+
+    #[test]
+    fn edge_clearance_rejects_via_inside_void_and_outside_board() {
+        let mut pcb = clean_pcb();
+        pcb.traces.clear();
+        pcb.outline.cutouts.push(vec![
+            Vec2::new(45., 35.),
+            Vec2::new(45., 45.),
+            Vec2::new(55., 45.),
+            Vec2::new(55., 35.),
+        ]);
+        for (x, expected) in [(50., true), (55.89, true), (55.9, false), (105., true)] {
+            pcb.vias[0].position.x = x;
+            assert_eq!(
+                check_drc(&pcb)
+                    .iter()
+                    .any(|v| v.rule == DrcRuleType::EdgeClearance),
+                expected,
+                "x={x}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_clearance_checks_concave_outer_boundary() {
+        let mut pcb = clean_pcb();
+        pcb.outline.vertices.splice(
+            1..1,
+            [
+                Vec2::new(30., 0.),
+                Vec2::new(30., 42.),
+                Vec2::new(33., 42.),
+                Vec2::new(33., 0.),
+            ],
+        );
+        assert_eq!(
+            check_drc(&pcb)
+                .iter()
+                .filter(|v| v.rule == DrcRuleType::EdgeClearance)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn detect_hole_to_hole_violation() {
         let mut pcb = clean_pcb();
         // Place two vias very close together
@@ -4632,6 +4885,41 @@ mod tests {
             model_3d: None,
             properties: std::collections::HashMap::new(),
         }
+    }
+
+    #[test]
+    fn via_annulus_clearance_obeys_pad_side_and_net() {
+        let mut pcb = clean_pcb();
+        pcb.traces.clear();
+        pcb.footprints = vec![footprint(
+            "D1",
+            (40., 40.),
+            0.,
+            vec![smd_pad("1", (0., 0.), "1")],
+        )];
+        pcb.vias = vec![Via {
+            position: Vec2::new(41., 40.),
+            diameter: 0.8,
+            drill: 0.4,
+            via_type: None,
+            start_layer: PcbLayer::FCu,
+            end_layer: PcbLayer::BCu,
+            net: "2".into(),
+            source: None,
+        }];
+        let detects = |pcb: &Pcb| {
+            check_drc(pcb).iter().any(|v| {
+                v.rule == DrcRuleType::Clearance
+                    && v.message.contains("via net")
+                    && (v.actual - 0.1).abs() < 1e-6
+            })
+        };
+        assert!(detects(&pcb));
+        pcb.vias[0].start_layer = PcbLayer::In1Cu;
+        assert!(!detects(&pcb));
+        pcb.vias[0].start_layer = PcbLayer::FCu;
+        pcb.vias[0].net = "1".into();
+        assert!(!detects(&pcb));
     }
 
     /// Two pads of the SAME footprint on different nets, closer than the rule

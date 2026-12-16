@@ -1014,6 +1014,8 @@
 [type EcadArt [EcadArt Str Str f64 f64 f64]]
 ; Board outline point: [EcadOutlinePt x y], in order; three or more replace EcadBoard's rectangle
 [type EcadOutlinePt [EcadOutlinePt f64 f64]]
+; Non-plated circular board cutout, center and diameter in mm. Not a copper pad.
+[type EcadCutoutCircle [EcadCutoutCircle f64 f64 f64]]
 ; Pour over a rectangle: [EcadPourRect net layer x0 y0 x1 y1 priority]
 [type EcadPourRect [EcadPourRect Str Str f64 f64 f64 f64 f64]]
 ; Net class: [EcadClass name trace-width clearance via-dia via-drill]; [EcadInClass net class]
@@ -1035,6 +1037,7 @@
 [let ecad-symbol [fn [ref lib val fp x y rot] [EcadSymbol ref lib val fp x y rot]]]
 [let ecad-conn [fn [net pin] [EcadConn net pin]]]
 [let ecad-board [fn [x0 y0 x1 y1 r t n] [EcadBoard x0 y0 x1 y1 r t n]]]
+[let ecad-cutout-circle [fn [x y dia] [EcadCutoutCircle x y dia]]]
 [let ecad-place [fn [ref x y rot] [EcadPlace ref x y rot]]]
 [let ecad-pour [fn [net layer] [EcadPour net layer]]]
 [let ecad-art [fn [ref fp x y rot] [EcadArt ref fp x y rot]]]

@@ -1176,8 +1176,29 @@ fn write_arc(e: &mut Emitter, a: &TraceArc, nets: &NetTable) {
     e.line(1, ")");
 }
 
-fn write_via(e: &mut Emitter, v: &Via, nets: &NetTable, copper: &[PcbLayer]) {
-    let uuid = e.uuid();
+/// Return (via index, required diameter in mm) for vias below the floor
+/// written to KiCad. This is an export preflight, not a change to vcad's
+/// general routing rules. In particular the default class size need not
+/// be the exported minimum when the board declares a finer class.
+pub fn kicad_via_diameter_issues(pcb: &Pcb) -> Vec<(usize, f64)> {
+    let copper = copper_layers(&pcb.stackup);
+    let minimum = min_via_diameter(pcb);
+    pcb.vias
+        .iter()
+        .enumerate()
+        .filter_map(|(index, via)| {
+            let (_, _, micro) = exported_via_span(via, &copper);
+            let floor = if micro {
+                pcb.rules.min_microvia_diameter
+            } else {
+                minimum
+            };
+            (via.diameter < floor - 1e-9).then_some((index, floor))
+        })
+        .collect()
+}
+
+fn exported_via_span(v: &Via, copper: &[PcbLayer]) -> (PcbLayer, PcbLayer, bool) {
     // KiCad reads a via's span as (outer, inner) in stack order; handed the
     // pair reversed it falls back to a through-hole, which shorts every layer
     // the via was never meant to touch.
@@ -1209,6 +1230,12 @@ fn write_via(e: &mut Emitter, v: &Via, nets: &NetTable, copper: &[PcbLayer]) {
         Some(_) => false,
         None => adjacent && outer && !through_span,
     };
+    (top, bottom, micro)
+}
+
+fn write_via(e: &mut Emitter, v: &Via, nets: &NetTable, copper: &[PcbLayer]) {
+    let uuid = e.uuid();
+    let (top, bottom, micro) = exported_via_span(v, copper);
     if top == PcbLayer::FCu && bottom == PcbLayer::BCu && !micro {
         e.line(1, "(via");
     } else if micro {
@@ -3151,6 +3178,36 @@ mod tests {
             keepouts: vec![],
             net_ties: vec![],
         }
+    }
+
+    #[test]
+    fn torc_via_floor_catches_undersize_without_weakening_the_rule() {
+        let mut pcb = sample_pcb();
+        pcb.rules.default_rules.via_diameter = 0.55;
+        pcb.vias[0].diameter = 0.50;
+        pcb.vias[0].drill = 0.20;
+        assert_eq!(kicad_via_diameter_issues(&pcb), vec![(0, 0.55)]);
+        pcb.vias[0].diameter = 0.55;
+        assert!(kicad_via_diameter_issues(&pcb).is_empty());
+        assert!(write_kicad_pcb(&pcb).contains("(via_min_size 0.55)"));
+    }
+
+    #[test]
+    fn kicad_via_floor_respects_fine_classes_and_microvias() {
+        let mut pcb = sample_pcb();
+        let mut fine = pcb.rules.default_rules.clone();
+        fine.name = "Fine".into();
+        fine.via_diameter = 0.5;
+        pcb.rules.class_rules.push(fine);
+        pcb.vias[0].diameter = 0.5;
+        assert!(kicad_via_diameter_issues(&pcb).is_empty());
+        pcb.vias[0].diameter = 0.49;
+        assert_eq!(kicad_via_diameter_issues(&pcb), vec![(0, 0.5)]);
+        pcb.vias[0].via_type = Some(vcad_ir::ecad::ViaType::Micro);
+        pcb.vias[0].diameter = 0.2;
+        assert!(kicad_via_diameter_issues(&pcb).is_empty());
+        pcb.vias[0].diameter = 0.19;
+        assert_eq!(kicad_via_diameter_issues(&pcb), vec![(0, 0.2)]);
     }
 
     #[test]
