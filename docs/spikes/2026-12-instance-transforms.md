@@ -1,0 +1,197 @@
+# Spike: instance transforms and a phone budget for the WebGPU path tracer
+
+2026-12-16. A time-boxed spike for the Muni shop configurator
+(`muni-shop/docs/plans/2026-12-16-configurator-design.md`), rungs 3 and 4:
+live 3D of a Lymb arm in vcad's own WebGPU path tracer, with joints that
+sweep. These findings are about the renderer only. Nothing in the shop was
+built or measured.
+
+## Answers
+
+| Question | Answer |
+|---|---|
+| 1. Can the tracer render rigid parts that move every frame without a BVH rebuild? | **Small, and now prototyped.** Instance support needed about 70 lines of WGSL and 200 lines of Rust (plus a 270-line test), all inside `vcad-kernel-raytrace`. kosm-render needs no change for correctness. It does need one small API for a fast per-frame upload (see "What is still needed"). |
+| 2. Frame time on a Lymb-sized scene | M4 Max (native Metal through wgpu): a **1 spp draft takes 14 ms at 400×300 and 32 ms at 600×450**. Settling to **64 spp takes 1.0 s at 400×300 and 2.1 s at 600×450**. **Phone: not measured.** An extrapolation puts it about 7× slower. The cost is in the integrator, not in the geometry. |
+| Baked scene size | 197k triangles across 8 links. **50.8 MB in GPU memory, 3.6 MB brotli on the wire.** The tracer runtime adds about **260 KB brotli** of wasm with no kernel. |
+
+## 1. Instance transforms
+
+### What existed
+
+- **CPU:** `src/tlas.rs` (backed by `kosm_render::Tlas`) already has a real two-level structure with shared BLASes.
+- **GPU:** this path had no instancing. `brep.wgsl::trace_bvh` walks one flat BVH in world space.
+- **Moving parts today: bake them.**
+  - `GpuScene::placed` moves packed analytic surfaces.
+  - `GpuScene::from_mesh_bvh_placed` moves triangles at pack time.
+  - `merge_all` unions the results.
+  - `ResidentScene::update_scene` (kosm-render) re-uploads everything.
+- **Problems with baking a moving arm:**
+  - Re-baking the arm costs **17.8 ms of CPU** and a **50.8 MB re-upload** per frame (measured).
+  - It needs the Rust packers at runtime, which means the kernel crates.
+  - `GpuScene::placed` silently skips triangle surfaces: `SURFACE_SLOTS` has no entry for type 7. Yet it moves their face and node AABBs, so on a mesh scene it would cull wrongly. The configurator's parts are meshes.
+
+### What the prototype adds (commit on this branch)
+
+| File | Change |
+|---|---|
+| `crates/vcad-kernel-raytrace/src/gpu/instanced.rs` (new) | `GpuScene::instanced(parts)` packs each part as its own BLAS (child indices made absolute). `set_instance_transform(i, &Transform)` re-poses one part. |
+| `crates/vcad-kernel-raytrace/src/gpu/shaders/brep.wgsl` | `trace_bvh` → `trace_bvh_from(root, o, d, t_max)`. `trace_scene` dispatches to `trace_instanced` when node 0 is an instance header. `hit_normal` and `hit_tangent` rotate back to world. |
+| `crates/vcad-kernel-raytrace/src/gpu/{mod,buffers}.rs` | Module wiring. `studio_lights_for_bvh` becomes `pub(super)`. |
+| `crates/vcad-kernel-raytrace/tests/instanced_scene.rs` (new) | Three GPU tests (below). |
+| `crates/vcad-kernel-raytrace/examples/arm_bench.rs` (new) | The question 2 benchmark. |
+
+Design points that keep it small:
+
+- **No sixth storage binding.**
+  - kosm-render gives a geometry module bindings 1..=5 and this crate already uses all five. Browsers guarantee only 10 storage buffers per stage, and the renderer takes the other five.
+  - So the instance records ride at the **front of the BVH-node slab** in node-shaped 48-byte records:
+    - one header record;
+    - per instance, a world AABB plus the BLAS root;
+    - per instance, the world→local 3×4 matrix, bit-cast into the node's fields.
+  - A non-instanced scene's node 0 is a real root with `is_leaf` 0 or 1, so the old path is unchanged.
+- **`RayHit` is untouched.**
+  - That struct belongs to kosm-render.
+  - Each face stores its instance index in `GpuFace::_pad2[0]`, which `hit_normal` uses to find the rotation.
+  - This only works while instances don't share a BLAS. That is true for an arm, where every link is unique.
+  - True BLAS sharing (100 identical bolts) would need an instance id in `RayHit`, which is a kosm-render change.
+- **The ray is transformed, not renormalised**, so `t` keeps the same meaning in every frame. No per-hit correction is needed.
+- **Instances are looped over linearly, with no top-level BVH.** Eight links means eight AABB tests per ray. A TLAS only pays off at hundreds of instances.
+- **Rigid transforms only.** Normals go back through the transpose.
+
+**Per-frame cost of a re-pose:** FK plus 8 records takes **1 µs of CPU**, and the bytes that change are **816 bytes** (1 + 2×8 nodes × 48 B).
+
+### Evidence
+
+`cargo test -p vcad-kernel-raytrace --features gpu --test instanced_scene -- --ignored`, all three pass on the M4 Max:
+
+- **`instanced_normals_match_the_baked_placement`.** A BRep cube plus a tessellated cylinder, swung about a skewed joint axis to four angles. The normals view (debug mode 1) matches the baked placement on **0 of ~16k pixels** at every angle. The test also asserts that the arm moved on screen.
+- **`instanced_shading_matches_the_unplaced_merge`.** At the identity pose, 64 spp shaded, the output is **byte-identical** to a plain `merge` of the same parts.
+- **`reposing_a_resident_instanced_scene_resets_cleanly`.** Steps: accumulate 16 frames, re-pose, `reset_accumulation`. The result is a new frame 1. Posing back reproduces the original frame 1 byte for byte, which is the "settle when still" contract.
+
+The arm itself renders posed through the instance path. The images are the desk pose at 600×450:
+
+| draft, 1 spp | settled, 64 spp |
+|---|---|
+| ![draft](2026-12-instance-transforms/draft-1spp-600x450.jpg) | ![settled](2026-12-instance-transforms/settled-64spp-600x450.jpg) |
+
+**Side finding, a pre-existing bug in the baked path.** At a rotated pose, 64 spp, `from_mesh_bvh_placed` renders dark facet stripes along a tessellated cylinder. Neither the unplaced mesh nor the instanced one has them. The normals view of the two paths is identical, so the defect is somewhere in the shading or secondary-ray path of the baked geometry. Reproduce it with `VCAD_ANGLE=0.8 VCAD_DUMP=dir` on the shading test. This affects `vcad-render --photoreal --gpu` with rotated mesh parts. It was not chased here.
+
+**Pre-existing test failures on main:** `gpu_history` (3), `gpu_reprojection` (2) and `retro_ring_mm` (1) fail on this Mac with or without this change. They were checked against the unmodified `brep.wgsl`.
+
+### What is still needed (not built)
+
+1. **A partial geometry write in kosm-render.**
+   - `ResidentScene::update_scene` rewrites every slab. On the arm that is 50.8 MB per frame: **5.4–6.1 ms** measured on the M4 Max, and worse on a phone.
+   - The per-frame pose needs only an 816-byte `writeBuffer` into slab 3 at offset 0. A `ResidentScene::write_geometry(slab, offset, bytes)` method is about 10 lines plus a test.
+   - Until it exists, the draft-frame numbers below exclude the upload, and the upload is reported separately.
+2. **Reprojection.** The history and reprojection path reprojects by camera only. While a joint moves, the accumulation must be reset, which is what the prototype does. Moving parts would ghost under temporal reuse. Per-instance motion vectors would be the fix, if a draft stream with history is wanted.
+3. **Smooth normals.** The STL bake carries none, so the parts shade faceted. Baking from GLB or the tessellator's own normals fixes that at zero runtime cost.
+
+## 2. Phone budget
+
+### Scene
+
+- **Source:** the lymb v10.8 arm from `~/Developer/rose/arm` (`rose_fork.py` + `skin_v10.py`, `ROSE_ARM=v10`).
+- **Links:** split at q = 0 into 8 rigid links: base, turret, upper, upperd, fore, yoke, wrist and tool. That is base + 7, of which the yoke is bolted (J5 is fixed in v10). Skin shells are included; the internal cable is left out.
+- **Pipeline:** `docs/spikes/2026-12-instance-transforms/split_links.py` writes one `.loon` per link plus `links.json` (the FK table). Then `vcad export <link>.loon <link>.stl` with the default tessellation, then `arm_bench`.
+- **Result:** 197,455 triangles, one material per link.
+- **Pose:** the desk pose (J1 −25°, J2 −50°, J3 20°, J4 100°, J6 −45°). The "drag" sweeps J2 every frame.
+
+### Measured: Apple M4 Max, native wgpu on Metal
+
+Measured with `cargo run --release -p vcad-kernel-raytrace --features gpu --example arm_bench -- DIR 400x300 600x450 585x780 800x600`. Conditions:
+
+- Renderer defaults, with edges and stylise off. Draft frames run at the renderer's frame-1 depth (2).
+- The GPU was otherwise idle (IOAccelerator utilisation 3–16%). CPU load average was 7–12 from other sessions, but the run is GPU-bound.
+- Each frame time is submit to `device.poll(wait)`, with no readback, as the median of 60 frames.
+
+| Resolution | Pixels | Draft frame, 1 spp, median (p90) | 64 spp, still | Pose upload, full slab rewrite (see fix 1) |
+|---|---|---|---|---|
+| 400×300 | 120k | **14.4 ms** (15.0) | **0.97 s** | 5.4 ms |
+| 600×450 (quarter of 1200×900) | 270k | **32.4 ms** (34.7) | **2.08 s** | 5.5 ms |
+| 585×780 (quarter of an iPhone portrait canvas at 3×) | 456k | **54.9 ms** (59.1) | **3.64 s** | 5.9 ms |
+| 800×600 | 480k | **59.7 ms** (61.0) | **3.69 s** | 6.1 ms |
+
+The tracer runs at about 8 M paths/s, linear in pixels.
+
+**The cost is in the integrator, not the geometry.** Each control below was run at 400×300 and holds the draft time between 12.6 and 14.9 ms:
+
+| Control | Draft time at 400×300 |
+|---|---|
+| The tool link alone (3.9k triangles, mostly sky on screen) | 13.7 ms |
+| Base + turret only (52k triangles) | 14.9 ms |
+| `max_depth` 1 | 13.8 ms |
+| No lights, no ground, depth 1, the tool alone | 12.6 ms |
+
+About 100 ns per pixel is a fixed cost of the main `integrator.wgsl` dispatch. ReSTIR and the refine pass are off. Triangle count, bounce count and lights barely move it. Two likely suspects, both unprofiled: register pressure or occupancy in the 2,800-line uber-shader, and the by-value `array<f32, 32>` surface params copied per intersection. **This is the lever for phones, not the BVH:** a slim draft kernel (primary hit plus one shadow ray) or a profiled integrator.
+
+### Phone: not measured
+
+WebGPU needs a secure context. A page served to the phone over a LAN IP gets no `navigator.gpu`, and a simulator does not stand in for a phone GPU. No wasm viewer page exists yet to put on one. Measuring it needs:
+
+- the small viewer below, built and served over HTTPS (a tunnel, or a local cert the phone trusts);
+- Safari on iOS 26+, or Chrome on Android;
+- someone to open it on the device.
+
+**Extrapolation, not a measurement.** The M4 Max has 40 GPU cores and an A18 Pro has 6, on a similar architecture and similar clocks. Expect a phone to run **about 7× slower**:
+
+- about 100 ms per 1 spp draft at 400×300, so about 10 fps while dragging;
+- about 7 s to 64 spp at 400×300;
+- about 25 s at the 585×780 portrait size.
+
+On that estimate, rung 3 (one pose, settle to photoreal) is usable on a phone at 400×300 with a denoiser on the draft. Rung 4 (joints that sweep live) works as a choppy draft and needs the integrator speed-up above to feel good. The turntable-frame fallback the design already plans covers devices that fail either way.
+
+### Baked scene size (surfaces + BVH, no kernel WASM)
+
+| Slab | Raw | gzip -9 | brotli -q11 |
+|---|---|---|---|
+| Surfaces (144 B per triangle) | 28.4 MB | 1.82 MB | 1.25 MB |
+| Faces (80 B per triangle) | 15.8 MB | 1.88 MB | 1.30 MB |
+| BVH nodes (48 B each) | 6.5 MB | 1.44 MB | 1.05 MB |
+| **Total** | **50.8 MB** | 5.14 MB | **3.60 MB** |
+| *For scale: the 8 STLs* | *9.9 MB* | *1.97 MB* | |
+
+Each triangle costs 257 bytes resident. The packing reuses the BRep layout: a triangle is a 32-float "surface" plus a trim-less "face". Compression hides that on the wire but not in GPU memory. A dedicated triangle layout would bring this to about 40 B per triangle resident (~8 MB) and give the shader smaller loads: indexed vertices plus a normal per vertex, with no face record. The arm is also mostly analytic (plates, cylinders). Per-link BRep packing would be far smaller still. The GPU BRep path caps `MAX_SURFACES` at 1024 per packed part, which an instanced arm stays under per link.
+
+## Recommendation: `@vcad/viewer`
+
+Ship **kosm-render's GPU tier compiled to wasm, plus the BRep geometry WGSL, plus a small loader.** The kernel wasm is not needed.
+
+- **Runtime size, measured.**
+  - A wasm32 build of kosm-render with `gpu`, exercising device init, pipeline, `ResidentScene` and a render pass: **1.25 MB raw, 355 KB gzip, 259 KB brotli** after `wasm-opt -Oz`.
+  - That includes the integrator WGSL embedded as strings.
+  - The BRep geometry WGSL (`surface.wgsl` + `brep.wgsl`) adds about 11 KB gzip.
+  - A probe crate was used for this; it is not committed.
+- **Don't reimplement the host side in JS.**
+  - kosm's `gpu/` is about 6.9k lines of Rust: pipeline, resident scene, history/denoiser, budget.
+  - The WGSL contract between them (bindings, uniforms layout, ReSTIR planes) changes with the renderer.
+  - Porting it to TypeScript forks the renderer.
+- **Bake offline.**
+  - Per product, run `vcad export` → per-link mesh → `GpuScene::instanced` → write the five slabs plus a manifest. The manifest holds link names, the FK table, materials and the instance-record offset.
+  - The configurator's "tool snaps to the arm" is one more instance whose parent is the wrist.
+- **The loader:**
+  1. Fetch the slabs (brotli).
+  2. Build a `ResidentScene`.
+  3. Each frame: FK in JS, write 816 bytes of instance records, reset if the pose changed, render 1 spp.
+  4. When still, keep accumulating.
+
+  It needs the partial-write API from fix 1.
+- **Before committing to rung 4:**
+  1. Add kosm `write_geometry`.
+  2. Profile the integrator's fixed ~100 ns per pixel, or add a draft kernel.
+  3. Switch to a compact triangle layout.
+  4. Build the viewer page once and measure on a real phone over HTTPS.
+
+  Items 1 and 4 are small. Item 2 is the unknown that decides whether live joint drag feels good on a phone.
+
+## Reproduce
+
+```bash
+# links: one loon per rigid link + links.json (FK table, mm)
+cd ~/Developer/rose/arm && ROSE_ARM=v10 uv run -q --with numpy --with manifold3d \
+  --with trimesh --with scipy --with pillow \
+  python <vcad>/docs/spikes/2026-12-instance-transforms/split_links.py OUT
+for l in base turret upper upperd fore yoke wrist tool; do vcad export OUT/$l.loon OUT/$l.stl; done
+cargo run --release -p vcad-kernel-raytrace --features gpu --example arm_bench -- OUT 400x300 600x450
+cargo test -p vcad-kernel-raytrace --features gpu --test instanced_scene -- --ignored
+```

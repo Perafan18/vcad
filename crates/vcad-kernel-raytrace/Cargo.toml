@@ -55,3 +55,7 @@ vcad-kernel-gpu = { path = "../vcad-kernel-gpu", version = "0.11.0" }
 # Same naga wgpu already builds (no new download): validates the composed
 # trace shader on machines with no GPU (tests/brep_shader_validates.rs).
 naga = { version = "30.0.1", features = ["wgsl-in"] }
+
+[[example]]
+name = "arm_bench"
+required-features = ["gpu"]
