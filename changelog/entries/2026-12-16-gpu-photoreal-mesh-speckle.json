@@ -1,0 +1,14 @@
+{
+  "id": "2026-12-16-gpu-photoreal-mesh-speckle",
+  "version": "0.11.0",
+  "date": "2026-12-16",
+  "category": "fix",
+  "title": "GPU photoreal: no dark speckle on rotated mesh parts",
+  "summary": "Finely tessellated parts placed at an angle rendered with dark acne-like speckle under --photoreal --gpu; the triangle hit distance is now re-solved at the surface.",
+  "features": [
+    "rendering",
+    "raytrace",
+    "gpu"
+  ],
+  "mcpTools": []
+}

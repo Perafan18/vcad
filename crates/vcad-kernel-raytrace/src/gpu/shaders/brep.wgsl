@@ -768,7 +768,7 @@ fn point_in_periodic_face(uv: vec2<f32>, face: GpuFace) -> bool {
     }
     var inner_offset = face.inner_start;
     for (var loop_idx = 0u; loop_idx < face.inner_loop_count; loop_idx++) {
-        let loop_size = bitcast<u32>(trim_verts[face.inner_desc_start + loop_idx].x);
+        let loop_size = u32(trim_verts[face.inner_desc_start + loop_idx].x);
         if loop_size >= 3u && in_polygon_any_branch(uv, inner_offset, loop_size, face.trim_flags) {
             return false;
         }
@@ -832,7 +832,7 @@ fn point_in_face(uv: vec2<f32>, face_idx: u32) -> bool {
     if face.inner_loop_count > 0u {
         var inner_offset = face.inner_start;
         for (var loop_idx = 0u; loop_idx < face.inner_loop_count; loop_idx++) {
-            let loop_size = bitcast<u32>(trim_verts[face.inner_desc_start + loop_idx].x);
+            let loop_size = u32(trim_verts[face.inner_desc_start + loop_idx].x);
             if loop_size >= 3u {
                 let inner_winding = winding_number_polygon(uv, inner_offset, loop_size);
                 if inner_winding != 0 {
@@ -888,23 +888,15 @@ fn refine_triangle_hit(origin: vec3<f32>, dir: vec3<f32>, hit: RayHit) -> RayHit
     if hit.face_idx == 0xFFFFFFFFu {
         return hit;
     }
-    var v0: vec3<f32>;
-    var v1: vec3<f32>;
-    var v2: vec3<f32>;
-    if hit_is_triangle(hit) {
-        let tri = triangles[hit.face_idx & ~TRI_BIT];
-        v0 = tri.v0;
-        v1 = tri.v1;
-        v2 = tri.v2;
-    } else {
-        let surface = surfaces[faces[hit.face_idx].surface_idx];
-        if surface.surface_type != SURFACE_TRIANGLE {
-            return hit;
-        }
-        v0 = vec3<f32>(surface.params[0], surface.params[1], surface.params[2]);
-        v1 = vec3<f32>(surface.params[3], surface.params[4], surface.params[5]);
-        v2 = vec3<f32>(surface.params[6], surface.params[7], surface.params[8]);
+    // Only the compact triangle path needs this; an analytic hit already
+    // went through `closest_approach`.
+    if !hit_is_triangle(hit) {
+        return hit;
     }
+    let tri = triangles[hit.face_idx & ~TRI_BIT];
+    let v0 = tri.v0;
+    let v1 = tri.v1;
+    let v2 = tri.v2;
     let n = cross(v1 - v0, v2 - v0);
     let denom = dot(n, dir);
     if abs(denom) < 1e-30 {

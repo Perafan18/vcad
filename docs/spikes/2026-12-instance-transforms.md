@@ -212,4 +212,7 @@ cd ~/Developer/rose/arm && ROSE_ARM=v10 uv run -q --with numpy --with manifold3d
 for l in base turret upper upperd fore yoke wrist tool; do vcad export OUT/$l.loon OUT/$l.stl; done
 cargo run --release -p vcad-kernel-raytrace --features gpu --example arm_bench -- OUT 400x300 600x450
 cargo test -p vcad-kernel-raytrace --features gpu --test instanced_scene -- --ignored
+# with the partial pose upload, against the local kosm branch (the flag goes before the subcommand)
+cargo --config "patch.crates-io.kosm-render.path=\"$HOME/Developer/kosm-instance-write/crates/kosm-render\"" \
+  run --release -p vcad-kernel-raytrace --features kosm-partial-write --example arm_bench -- OUT 400x300 600x450
 ```

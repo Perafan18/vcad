@@ -484,13 +484,12 @@ pub struct GpuVec2 {
 }
 
 impl GpuVec2 {
-    /// An inner-loop size stored among the trim vertices: the count's bits
-    /// in `x`, read back in the shader with `bitcast<u32>`. Small integers
-    /// are denormal floats, which survive an upload untouched because
-    /// nothing ever does arithmetic on them.
+    /// An inner-loop size stored among the trim vertices: the count as a
+    /// float in `x` (exact up to 2^24, far past [`MAX_TRIM_VERTS`]), read
+    /// back in the shader with `u32()`.
     pub fn loop_size(count: u32) -> Self {
         Self {
-            x: f32::from_bits(count),
+            x: count as f32,
             y: 0.0,
         }
     }
@@ -513,7 +512,7 @@ pub struct GpuScene {
     pub bvh_nodes: Vec<GpuBvhNode>,
     /// Trim loop vertices (UV coordinates) - outer and inner loops - and,
     /// after each face's inner vertices, that face's inner-loop sizes: one
-    /// element per hole, the vertex count bit-cast into `x`
+    /// element per hole, the vertex count as a float in `x`
     /// ([`GpuVec2::loop_size`]). They used to have a buffer of their own;
     /// folding them in here is what freed a binding for `triangles`.
     pub trim_verts: Vec<GpuVec2>,
@@ -1756,7 +1755,7 @@ mod tests {
 
     #[test]
     fn inner_loop_sizes_ride_the_trim_buffer() {
-        assert_eq!(GpuVec2::loop_size(7).x.to_bits(), 7);
+        assert_eq!(GpuVec2::loop_size(7).x, 7.0);
     }
 
     #[test]
