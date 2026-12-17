@@ -20,6 +20,9 @@ use vcad_kernel_raytrace::{BrepBvh, Bvh};
 
 const W: u32 = 128;
 const H: u32 = 128;
+/// Facets round the arm cylinder. Fine on purpose: thin triangles are what
+/// expose an imprecise hit distance.
+const SEGS: u32 = 512;
 
 fn ctx_or_skip(test: &str) -> Option<&'static GpuContext> {
     match pollster::block_on(GpuContext::init()) {
@@ -85,7 +88,7 @@ fn arm_mesh(pose: &Transform) -> vcad_kernel_tessellate::TriangleMesh {
     let segs: u32 = std::env::var("VCAD_SEGS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(48);
+        .unwrap_or(SEGS);
     let arm = make_cylinder(4.0, 40.0, segs);
     let mut mesh = vcad_kernel_tessellate::tessellate_brep(&arm, segs);
     // Lay the cylinder (axis +z) along +x, then sit its root on the joint.
@@ -295,20 +298,20 @@ fn reposing_a_resident_instanced_scene_resets_cleanly() {
 /// by vertex before packing (`arm_mesh(pose)` + `from_mesh_bvh`, no
 /// placement anywhere).
 ///
-/// **What this found (spike, 2026-12-16).** At this skewed joint pose the
-/// referee and the baked render are *darker* than the instanced one from the
-/// first bounce on (depth 1 matches exactly), and the gap grows with
-/// tessellation: mean 0.58/255 at 48 segments, 1.4–1.6/255 at 512
-/// (`VCAD_SEGS`, smooth or `VCAD_FLAT`). At 512 segments the referee's arm
-/// is visibly mottled with acne-like dark speckle (`VCAD_DUMP`); the
-/// instanced arm is a clean matte cylinder, like the unrotated part.
-/// Translation and a z rotation match exactly (`VCAD_POSE=trans|rotz`), and
-/// the referee packed as an identity instance is byte-identical
-/// (`VCAD_CONTROL=1`). Most likely, the f32 rounding of vertices rotated into
-/// world space makes spurious secondary-ray self-hits, and the instanced
-/// path avoids that by keeping vertices in the part's own frame. That is not
-/// proven: a world-space self-hit floor and a robust slab test changed
-/// nothing. The assertion bounds today's gap at 48 segments.
+/// All three — referee, instanced, and the baked `from_mesh_bvh_placed` —
+/// must agree, on a finely tessellated cylinder (512 thin facets), which is
+/// the case that used to fail.
+///
+/// **What this caught (2026-12-16).** The referee and the baked render came
+/// out darker than the instanced one from the first bounce on, with
+/// acne-like speckle that grew with tessellation (mean 0.6/255 at 48
+/// segments, 1.6/255 at 512). Cause: Möller-Trumbore's `t` from a far origin
+/// is not accurate enough on thin triangles, so the integrator's hit point
+/// landed under the facet and bounce rays started inside the part. The
+/// instanced arm escaped it only because its vertices were axis-aligned in
+/// its own frame. Fixed by `refine_triangle_hit` in `brep.wgsl`; with it the
+/// three renders differ by 0.001/255. `VCAD_SEGS`, `VCAD_FLAT`, `VCAD_POSE`
+/// and `VCAD_CONTROL` are the knobs that isolated it.
 #[test]
 #[ignore = "requires GPU"]
 fn instanced_shading_matches_a_premoved_mesh_off_identity() {
@@ -360,9 +363,13 @@ fn instanced_shading_matches_a_premoved_mesh_off_identity() {
     dump("offid-baked", &b);
     let ri = differing_pixels(&r, &i, 24);
     let rb = differing_pixels(&r, &b, 24);
-    eprintln!("64 spp at 0.8 rad, pixels off by >24/255: instanced {ri}, baked {rb}");
+    eprintln!("64 spp, skewed pose, pixels off by >24/255: instanced {ri}, baked {rb}");
     assert!(
-        ri * 100 < (W * H) as usize,
-        "instanced differs from the pre-moved mesh on {ri} pixels",
+        ri <= 4,
+        "instanced differs from the pre-moved mesh on {ri} pixels"
+    );
+    assert!(
+        rb <= 4,
+        "baked differs from the pre-moved mesh on {rb} pixels"
     );
 }

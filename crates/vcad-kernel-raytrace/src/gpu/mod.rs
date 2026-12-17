@@ -17,7 +17,7 @@ pub use buffers::{
     TRIM_PERIODIC_V, TRIM_WHOLE,
 };
 pub use geometry::BrepGeometry;
-pub use instanced::NODE_INSTANCED;
+pub use instanced::{INSTANCE_SLAB, NODE_INSTANCED};
 
 // The renderer, re-exported. `RayTracePipeline::new` is the one signature that
 // changed: it now takes the geometry module the pipeline is built for, which

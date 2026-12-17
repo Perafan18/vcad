@@ -38,6 +38,10 @@ use vcad_kernel_math::{Point3, Transform, Vec3};
 
 use super::buffers::{GpuBvhNode, GpuScene};
 
+/// Which geometry slab the instance records are at the front of (the BVH
+/// nodes: third of the five `GpuGeometry::slabs`).
+pub const INSTANCE_SLAB: usize = 2;
+
 /// `is_leaf` value of node 0 in an instanced scene.
 pub const NODE_INSTANCED: u32 = 2;
 
@@ -165,10 +169,18 @@ impl GpuScene {
         self.bvh_nodes[0].aabb_max = [hi[0], hi[1], hi[2], 0.0];
     }
 
-    /// The instance records as bytes: what a per-frame pose update has to
+    /// Size of the instance records: what a per-frame pose update has to
     /// upload (nodes `0 ..= 2n`).
     pub fn instance_record_bytes(&self) -> usize {
         (1 + 2 * self.instance_count()) * std::mem::size_of::<GpuBvhNode>()
+    }
+
+    /// The instance records themselves, for
+    /// `ResidentScene::write_geometry(ctx, INSTANCE_SLAB, 0, ..)`: after
+    /// [`Self::set_instance_transform`], this is everything that changed.
+    pub fn instance_records(&self) -> &[u8] {
+        let n = 1 + 2 * self.instance_count();
+        bytemuck::cast_slice(&self.bvh_nodes[..n.min(self.bvh_nodes.len())])
     }
 }
 

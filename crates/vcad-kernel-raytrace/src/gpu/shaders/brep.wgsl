@@ -825,7 +825,40 @@ fn trace_debug(origin: vec3<f32>, dir: vec3<f32>) -> RayHit {
 
 // BVH traversal
 fn trace_bvh(origin: vec3<f32>, dir: vec3<f32>) -> RayHit {
-    return trace_bvh_from(0u, origin, dir, MAX_T);
+    return refine_triangle_hit(origin, dir, trace_bvh_from(0u, origin, dir, MAX_T));
+}
+
+// Re-solve a triangle hit's `t` from next to the surface.
+//
+// Möller-Trumbore from an origin `t` away leaves an error in `t` that scales
+// with `t` and with how thin the triangle is (its determinant is a
+// cancellation). On a tessellated cylinder seen from a metre off that is
+// more than the self-hit offset, so the integrator's `origin + dir * t`
+// lands *under* the facet and the bounce ray it spawns there starts inside
+// the part: dark speckle from the first bounce on. Sliding the origin to the
+// first answer and intersecting the facet's plane again makes the remaining
+// error the size of the correction, not of the ray. Same idea as
+// `closest_approach` for the analytic solves.
+fn refine_triangle_hit(origin: vec3<f32>, dir: vec3<f32>, hit: RayHit) -> RayHit {
+    if hit.face_idx == 0xFFFFFFFFu {
+        return hit;
+    }
+    let surface = surfaces[faces[hit.face_idx].surface_idx];
+    if surface.surface_type != SURFACE_TRIANGLE {
+        return hit;
+    }
+    let v0 = vec3<f32>(surface.params[0], surface.params[1], surface.params[2]);
+    let v1 = vec3<f32>(surface.params[3], surface.params[4], surface.params[5]);
+    let v2 = vec3<f32>(surface.params[6], surface.params[7], surface.params[8]);
+    let n = cross(v1 - v0, v2 - v0);
+    let denom = dot(n, dir);
+    if abs(denom) < 1e-30 {
+        return hit;
+    }
+    let p = origin + dir * hit.t;
+    var out = hit;
+    out.t = hit.t + dot(n, v0 - p) / denom;
+    return out;
 }
 
 // Walk the tree rooted at `root`, keeping only hits nearer than `t_max`.
@@ -1063,7 +1096,7 @@ fn trace_instanced(origin: vec3<f32>, dir: vec3<f32>) -> RayHit {
         let ld = vec3<f32>(dot(r[0].xyz, dir), dot(r[1].xyz, dir), dot(r[2].xyz, dir));
         let hit = trace_bvh_from(rec.left_or_first, lo, ld, best.t);
         if hit.face_idx != 0xFFFFFFFFu {
-            best = hit;
+            best = refine_triangle_hit(lo, ld, hit);
         }
     }
     return best;
