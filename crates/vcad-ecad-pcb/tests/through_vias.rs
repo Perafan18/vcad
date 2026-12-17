@@ -192,7 +192,11 @@ fn through_vias_only_plane_drops_are_through() {
         ..Default::default()
     };
     let r = route_all_with_opts(&pcb, 0.2, &[], &opts);
-    assert!(r.vias.len() >= 6, "every plane pad drops a via: {:?}", r.vias);
+    assert!(
+        r.vias.len() >= 6,
+        "every plane pad drops a via: {:?}",
+        r.vias
+    );
     for v in &r.vias {
         let span = [v.start_layer, v.end_layer];
         assert!(

@@ -561,11 +561,12 @@ fn route_all_once(
     // inside the net's own plane, so pairs and signals route around nothing
     // they could have used. Committed as fixed board copper before every
     // other pass; the stitch passes skip the pads it served.
-    let micro_fan = if !planes.is_empty() && planned_microvia_fanout() && !super::maze::through_only() {
-        plan_microvia_fanout(pcb, &planes, nets_filter)
-    } else {
-        Vec::new()
-    };
+    let micro_fan =
+        if !planes.is_empty() && planned_microvia_fanout() && !super::maze::through_only() {
+            plan_microvia_fanout(pcb, &planes, nets_filter)
+        } else {
+            Vec::new()
+        };
     let micro_pads: Vec<Vec2> = micro_fan.iter().map(|m| m.0).collect();
     let micro_board;
     let pcb = if micro_fan.is_empty() {
