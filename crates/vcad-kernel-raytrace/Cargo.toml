@@ -45,6 +45,11 @@ default = []
 # to kosm-render. `vcad-kernel-gpu` is only how the tests get a `GpuContext`,
 # so it lives in dev-dependencies.
 gpu = ["dep:wgpu", "kosm-render/gpu"]
+# `examples/arm_bench` uploads only the instance records per pose, through
+# `ResidentScene::write_geometry`. That is in kosm (muni-works/kosm branch
+# `claude/instance-partial-write`) but not in the rev pinned in the workspace
+# `[patch]`; turn this on once the pin has it and then delete the feature.
+kosm-partial-write = ["gpu"]
 
 [dev-dependencies]
 vcad-kernel-fillet = { path = "../vcad-kernel-fillet" }
