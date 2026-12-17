@@ -38,6 +38,12 @@ fn state(frame: u32, debug: u32) -> GpuRenderState {
     s.stylize = 0;
     s.ground_enabled = 0;
     s.debug_mode = debug;
+    if let Some(d) = std::env::var("VCAD_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        s.max_depth = d;
+    }
     s
 }
 
@@ -70,13 +76,25 @@ fn lights() -> Vec<GpuAreaLight> {
 /// horizontal joint axis through (0, 0, 20).
 fn parts() -> (vcad_kernel_primitives::BRepSolid, Bvh) {
     let base = make_cube(20.0, 20.0, 20.0);
-    let arm = make_cylinder(4.0, 40.0, 48);
-    let mut mesh = vcad_kernel_tessellate::tessellate_brep(&arm, 48);
+    (base, Bvh::build_mesh(&arm_mesh(&Transform::identity())))
+}
+
+/// The tessellated arm, laid along +x on the joint, then moved by `pose` —
+/// vertex by vertex, here in the test, with no packer involved.
+fn arm_mesh(pose: &Transform) -> vcad_kernel_tessellate::TriangleMesh {
+    let segs: u32 = std::env::var("VCAD_SEGS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(48);
+    let arm = make_cylinder(4.0, 40.0, segs);
+    let mut mesh = vcad_kernel_tessellate::tessellate_brep(&arm, segs);
     // Lay the cylinder (axis +z) along +x, then sit its root on the joint.
-    let lay = Transform::translation(10.0, 10.0, 20.0).then(&Transform::rotation_about_axis(
-        &Dir3::new_normalize(Vec3::new(0.0, 1.0, 0.0)),
-        std::f64::consts::FRAC_PI_2,
-    ));
+    let lay =
+        pose.then(&Transform::translation(10.0, 10.0, 20.0))
+            .then(&Transform::rotation_about_axis(
+                &Dir3::new_normalize(Vec3::new(0.0, 1.0, 0.0)),
+                std::f64::consts::FRAC_PI_2,
+            ));
     for v in mesh.vertices.chunks_mut(3) {
         let p = lay.apply_point(&Point3::new(v[0] as f64, v[1] as f64, v[2] as f64));
         v.copy_from_slice(&[p.x as f32, p.y as f32, p.z as f32]);
@@ -85,7 +103,11 @@ fn parts() -> (vcad_kernel_primitives::BRepSolid, Bvh) {
         let d = lay.apply_vec(&Vec3::new(n[0] as f64, n[1] as f64, n[2] as f64));
         n.copy_from_slice(&[d.x as f32, d.y as f32, d.z as f32]);
     }
-    (base, Bvh::build_mesh(&mesh))
+    if std::env::var("VCAD_FLAT").is_ok() {
+        // Flat shading, as an STL bake (no vertex normals) gives.
+        mesh.normals.clear();
+    }
+    mesh
 }
 
 fn joint(angle: f64) -> Transform {
@@ -266,5 +288,81 @@ fn reposing_a_resident_instanced_scene_resets_cleanly() {
     assert_eq!(
         first, back,
         "posing back and resetting did not reproduce frame 1"
+    );
+}
+
+/// Off the identity pose, shaded: the referee is the arm mesh moved vertex
+/// by vertex before packing (`arm_mesh(pose)` + `from_mesh_bvh`, no
+/// placement anywhere).
+///
+/// **What this found (spike, 2026-12-16).** At this skewed joint pose the
+/// referee and the baked render are *darker* than the instanced one from the
+/// first bounce on (depth 1 matches exactly), and the gap grows with
+/// tessellation: mean 0.58/255 at 48 segments, 1.4–1.6/255 at 512
+/// (`VCAD_SEGS`, smooth or `VCAD_FLAT`). At 512 segments the referee's arm
+/// is visibly mottled with acne-like dark speckle (`VCAD_DUMP`); the
+/// instanced arm is a clean matte cylinder, like the unrotated part.
+/// Translation and a z rotation match exactly (`VCAD_POSE=trans|rotz`), and
+/// the referee packed as an identity instance is byte-identical
+/// (`VCAD_CONTROL=1`). Most likely, the f32 rounding of vertices rotated into
+/// world space makes spurious secondary-ray self-hits, and the instanced
+/// path avoids that by keeping vertices in the part's own frame. That is not
+/// proven: a world-space self-hit floor and a robust slab test changed
+/// nothing. The assertion bounds today's gap at 48 segments.
+#[test]
+#[ignore = "requires GPU"]
+fn instanced_shading_matches_a_premoved_mesh_off_identity() {
+    let Some(ctx) = ctx_or_skip("instanced_shading_matches_a_premoved_mesh_off_identity") else {
+        return;
+    };
+    let (base, arm) = parts();
+    let pose = match std::env::var("VCAD_POSE").as_deref() {
+        Ok("trans") => Transform::translation(3.0, -8.0, 5.0),
+        Ok("rotz") => Transform::rotation_z(0.8),
+        _ => joint(0.8),
+    };
+    let mut inst = instanced(&base, &arm);
+    inst.set_instance_transform(1, &pose);
+    let mut premoved = GpuScene::from_brep(&base)
+        .unwrap()
+        .merge(GpuScene::from_mesh_bvh(&Bvh::build_mesh(&arm_mesh(&pose))).unwrap());
+    premoved.lights = lights();
+    let bake = baked(&base, &arm, &pose);
+
+    let pipeline = vcad_kernel_raytrace::gpu::brep_pipeline(ctx).expect("pipeline");
+    let cam = camera();
+    let render64 = |scene: &GpuScene| {
+        let mut res = pipeline.resident_scene(ctx, scene, W, H);
+        let mut px = Vec::new();
+        for f in 1..=64u32 {
+            px = pollster::block_on(pipeline.render_resident(ctx, &mut res, &cam, state(f, 0)))
+                .unwrap();
+        }
+        px
+    };
+    let (r, i, b) = (render64(&premoved), render64(&inst), render64(&bake));
+    if std::env::var("VCAD_CONTROL").is_ok() {
+        // The pre-moved mesh as an identity instance: instancing machinery
+        // with world-frame vertices.
+        let mut c = GpuScene::instanced(vec![
+            GpuScene::from_brep(&base).unwrap(),
+            GpuScene::from_mesh_bvh(&Bvh::build_mesh(&arm_mesh(&pose))).unwrap(),
+        ]);
+        c.lights = lights();
+        let ci = render64(&c);
+        eprintln!(
+            "control (premoved as identity instance) vs premoved: {}",
+            differing_pixels(&r, &ci, 0)
+        );
+    }
+    dump("offid-premoved", &r);
+    dump("offid-instanced", &i);
+    dump("offid-baked", &b);
+    let ri = differing_pixels(&r, &i, 24);
+    let rb = differing_pixels(&r, &b, 24);
+    eprintln!("64 spp at 0.8 rad, pixels off by >24/255: instanced {ri}, baked {rb}");
+    assert!(
+        ri * 100 < (W * H) as usize,
+        "instanced differs from the pre-moved mesh on {ri} pixels",
     );
 }

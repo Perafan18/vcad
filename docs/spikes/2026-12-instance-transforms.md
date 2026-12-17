@@ -10,8 +10,8 @@ built or measured.
 
 | Question | Answer |
 |---|---|
-| 1. Can the tracer render rigid parts that move every frame without a BVH rebuild? | **Small, and now prototyped.** Instance support needed about 70 lines of WGSL and 200 lines of Rust (plus a 270-line test), all inside `vcad-kernel-raytrace`. kosm-render needs no change for correctness. It does need one small API for a fast per-frame upload (see "What is still needed"). |
-| 2. Frame time on a Lymb-sized scene | M4 Max (native Metal through wgpu): a **1 spp draft takes 14 ms at 400×300 and 32 ms at 600×450**. Settling to **64 spp takes 1.0 s at 400×300 and 2.1 s at 600×450**. **Phone: not measured.** An extrapolation puts it about 7× slower. The cost is in the integrator, not in the geometry. |
+| 1. Can the tracer render rigid parts that move every frame without a BVH rebuild? | **Small, and now prototyped.** One open discrepancy under skewed rotations (§1 Evidence); the evidence points at the baked path, not the instanced one. Instance support needed about 70 lines of WGSL and 200 lines of Rust (plus a 270-line test), all inside `vcad-kernel-raytrace`. kosm-render needs no change for correctness. It does need one small API for a fast per-frame upload (see "What is still needed"). |
+| 2. Frame time on a Lymb-sized scene | M4 Max (native Metal through wgpu): a **1 spp draft takes 14 ms at 400×300 and 32 ms at 600×450**. Settling to **64 spp takes 1.0 s at 400×300 and 2.1 s at 600×450**. **Phone: not measured.** A core-count ratio suggests about 7× slower. The cost is in the integrator, not in the geometry. |
 | Baked scene size | 197k triangles across 8 links. **50.8 MB in GPU memory, 3.6 MB brotli on the wire.** The tracer runtime adds about **260 KB brotli** of wasm with no kernel. |
 
 ## 1. Instance transforms
@@ -28,7 +28,7 @@ built or measured.
 - **Problems with baking a moving arm:**
   - Re-baking the arm costs **17.8 ms of CPU** and a **50.8 MB re-upload** per frame (measured).
   - It needs the Rust packers at runtime, which means the kernel crates.
-  - `GpuScene::placed` silently skips triangle surfaces: `SURFACE_SLOTS` has no entry for type 7. Yet it moves their face and node AABBs, so on a mesh scene it would cull wrongly. The configurator's parts are meshes.
+  - Read from the code, not run: `GpuScene::placed` silently skips triangle surfaces, because `SURFACE_SLOTS` has no entry for type 7. Yet it moves their face and node AABBs, so on a mesh scene it would cull wrongly. The configurator's parts are meshes.
 
 ### What the prototype adds (commit on this branch)
 
@@ -62,19 +62,25 @@ Design points that keep it small:
 
 ### Evidence
 
-`cargo test -p vcad-kernel-raytrace --features gpu --test instanced_scene -- --ignored`, all three pass on the M4 Max:
+`cargo test -p vcad-kernel-raytrace --features gpu --test instanced_scene -- --ignored`, all four pass on the M4 Max:
 
 - **`instanced_normals_match_the_baked_placement`.** A BRep cube plus a tessellated cylinder, swung about a skewed joint axis to four angles. The normals view (debug mode 1) matches the baked placement on **0 of ~16k pixels** at every angle. The test also asserts that the arm moved on screen.
 - **`instanced_shading_matches_the_unplaced_merge`.** At the identity pose, 64 spp shaded, the output is **byte-identical** to a plain `merge` of the same parts.
+- **`instanced_shading_matches_a_premoved_mesh_off_identity`.** 64 spp at the skewed pose, against a referee that is the mesh with its vertices moved before packing (no placement code involved):
+  - A translation or a z rotation matches the referee exactly.
+  - At the skewed pose, the instanced render is slightly brighter from the first bounce on; direct lighting alone matches exactly. The gap is a mean of 0.6/255 at 48 segments and 1.4–1.6/255 at 512, smooth or flat-shaded.
+  - The referee packed as an identity instance is byte-identical to it, so the gap comes from where the vertices live, not from the instance plumbing.
+  - **The darker image is the wrong one.** At 512 segments the referee's arm is covered in acne-like speckle, and the instanced arm is a clean matte cylinder like the unrotated part (image below). The baked `from_mesh_bvh_placed` path shows the same darkening, as dark facet stripes at 48 segments.
+  - Most likely cause: f32 rounding of vertices rotated into world space creates spurious secondary-ray self-hits. Keeping vertices in the part's own frame avoids that. **Not root-caused:** a world-space self-hit floor and a robust slab test (Ize 2013) both left the result bit-identical. If it holds, the baked path that `vcad-render --photoreal --gpu` ships for rotated mesh parts has this acne today.
 - **`reposing_a_resident_instanced_scene_resets_cleanly`.** Steps: accumulate 16 frames, re-pose, `reset_accumulation`. The result is a new frame 1. Posing back reproduces the original frame 1 byte for byte, which is the "settle when still" contract.
+
+![world-space rotated vertices (left) vs instanced (right), 512 flat segments, 64 spp](2026-12-instance-transforms/rotated-512seg-world-vs-instanced.png)
 
 The arm itself renders posed through the instance path. The images are the desk pose at 600×450:
 
 | draft, 1 spp | settled, 64 spp |
 |---|---|
 | ![draft](2026-12-instance-transforms/draft-1spp-600x450.jpg) | ![settled](2026-12-instance-transforms/settled-64spp-600x450.jpg) |
-
-**Side finding, a pre-existing bug in the baked path.** At a rotated pose, 64 spp, `from_mesh_bvh_placed` renders dark facet stripes along a tessellated cylinder. Neither the unplaced mesh nor the instanced one has them. The normals view of the two paths is identical, so the defect is somewhere in the shading or secondary-ray path of the baked geometry. Reproduce it with `VCAD_ANGLE=0.8 VCAD_DUMP=dir` on the shading test. This affects `vcad-render --photoreal --gpu` with rotated mesh parts. It was not chased here.
 
 **Pre-existing test failures on main:** `gpu_history` (3), `gpu_reprojection` (2) and `retro_ring_mm` (1) fail on this Mac with or without this change. They were checked against the unmodified `brep.wgsl`.
 
@@ -139,7 +145,7 @@ WebGPU needs a secure context. A page served to the phone over a LAN IP gets no 
 - about 7 s to 64 spp at 400×300;
 - about 25 s at the 585×780 portrait size.
 
-On that estimate, rung 3 (one pose, settle to photoreal) is usable on a phone at 400×300 with a denoiser on the draft. Rung 4 (joints that sweep live) works as a choppy draft and needs the integrator speed-up above to feel good. The turntable-frame fallback the design already plans covers devices that fail either way.
+**Verdict: Mac yes; phone unknown until measured.** The 7× is a core-count ratio, not a run. If it holds, rung 3 at 400×300 settles in seconds and rung 4 drafts at about 10 fps. That makes the integrator speed-up above the deciding work for rung 4. The turntable-frame fallback the design already plans covers devices that fail.
 
 ### Baked scene size (surfaces + BVH, no kernel WASM)
 
@@ -151,14 +157,15 @@ On that estimate, rung 3 (one pose, settle to photoreal) is usable on a phone at
 | **Total** | **50.8 MB** | 5.14 MB | **3.60 MB** |
 | *For scale: the 8 STLs* | *9.9 MB* | *1.97 MB* | |
 
-Each triangle costs 257 bytes resident. The packing reuses the BRep layout: a triangle is a 32-float "surface" plus a trim-less "face". Compression hides that on the wire but not in GPU memory. A dedicated triangle layout would bring this to about 40 B per triangle resident (~8 MB) and give the shader smaller loads: indexed vertices plus a normal per vertex, with no face record. The arm is also mostly analytic (plates, cylinders). Per-link BRep packing would be far smaller still. The GPU BRep path caps `MAX_SURFACES` at 1024 per packed part, which an instanced arm stays under per link.
+Each triangle costs 257 bytes resident. The packing reuses the BRep layout: a triangle is a 32-float "surface" plus a trim-less "face". Compression hides that on the wire but not in GPU memory. A dedicated triangle layout would bring this to about 40 B per triangle resident (~8 MB) and give the shader smaller loads: indexed vertices plus a normal per vertex, with no face record. The arm is also mostly analytic (plates, cylinders), so per-link BRep packing could be far smaller. That is not checked here: `GpuScene::from_brep` caps a packed part at 1024 surfaces, and nobody has counted the links' surfaces.
 
 ## Recommendation: `@vcad/viewer`
 
 Ship **kosm-render's GPU tier compiled to wasm, plus the BRep geometry WGSL, plus a small loader.** The kernel wasm is not needed.
 
-- **Runtime size, measured.**
-  - A wasm32 build of kosm-render with `gpu`, exercising device init, pipeline, `ResidentScene` and a render pass: **1.25 MB raw, 355 KB gzip, 259 KB brotli** after `wasm-opt -Oz`.
+- **Runtime size: it builds for wasm32; size only.**
+  - A probe crate calling kosm-render with `gpu` (device init, pipeline, `ResidentScene`, a render pass) compiles for wasm32: **1.25 MB raw, 355 KB gzip, 259 KB brotli** after `wasm-opt -Oz`.
+  - No wasm-bindgen JS glue was generated (version mismatch) and it never ran in a browser.
   - That includes the integrator WGSL embedded as strings.
   - The BRep geometry WGSL (`surface.wgsl` + `brep.wgsl`) adds about 11 KB gzip.
   - A probe crate was used for this; it is not committed.
