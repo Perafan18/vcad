@@ -10,9 +10,9 @@ built or measured.
 
 | Question | Answer |
 |---|---|
-| 1. Can the tracer render rigid parts that move every frame without a BVH rebuild? | **Small, and now prototyped.** One open discrepancy under skewed rotations (§1 Evidence); the evidence points at the baked path, not the instanced one. Instance support needed about 70 lines of WGSL and 200 lines of Rust (plus a 270-line test), all inside `vcad-kernel-raytrace`. kosm-render needs no change for correctness. It does need one small API for a fast per-frame upload (see "What is still needed"). |
+| 1. Can the tracer render rigid parts that move every frame without a BVH rebuild? | **Small, and now prototyped.** The one discrepancy it turned up (speckle under skewed rotations) was a hit-distance bug in the existing triangle path, now fixed (§1 Evidence). Instance support needed about 70 lines of WGSL and 200 lines of Rust (plus a 270-line test), all inside `vcad-kernel-raytrace`. kosm-render needs no change for correctness. The one small API a fast per-frame upload needs, `ResidentScene::write_geometry`, is written and tested on a kosm branch (§1 Follow-ups). |
 | 2. Frame time on a Lymb-sized scene | M4 Max (native Metal through wgpu): a **1 spp draft takes 14 ms at 400×300 and 32 ms at 600×450**. Settling to **64 spp takes 1.0 s at 400×300 and 2.1 s at 600×450**. **Phone: not measured.** A core-count ratio suggests about 7× slower. The cost is in the integrator, not in the geometry. |
-| Baked scene size | 197k triangles across 8 links. **50.8 MB in GPU memory, 3.6 MB brotli on the wire.** The tracer runtime adds about **260 KB brotli** of wasm with no kernel. |
+| Baked scene size | 197k triangles across 8 links. **19.2 MB in GPU memory, 2.1 MB brotli on the wire** with the compact triangle record (it was 50.8 MB / 3.6 MB on the BRep layout). The tracer runtime adds about **260 KB brotli** of wasm with no kernel. |
 
 ## 1. Instance transforms
 
@@ -51,7 +51,7 @@ Design points that keep it small:
   - A non-instanced scene's node 0 is a real root with `is_leaf` 0 or 1, so the old path is unchanged.
 - **`RayHit` is untouched.**
   - That struct belongs to kosm-render.
-  - Each face stores its instance index in `GpuFace::_pad2[0]`, which `hit_normal` uses to find the rotation.
+  - Each face stores its instance index in `GpuFace::_pad2[0]` (a mesh triangle in `GpuTriangle::instance`), which `hit_normal` uses to find the rotation.
   - This only works while instances don't share a BLAS. That is true for an arm, where every link is unique.
   - True BLAS sharing (100 identical bolts) would need an instance id in `RayHit`, which is a kosm-render change.
 - **The ray is transformed, not renormalised**, so `t` keeps the same meaning in every frame. No per-hit correction is needed.
@@ -68,13 +68,13 @@ Design points that keep it small:
 - **`instanced_shading_matches_the_unplaced_merge`.** At the identity pose, 64 spp shaded, the output is **byte-identical** to a plain `merge` of the same parts.
 - **`instanced_shading_matches_a_premoved_mesh_off_identity`.** 64 spp at the skewed pose, against a referee that is the mesh with its vertices moved before packing (no placement code involved):
   - A translation or a z rotation matches the referee exactly.
-  - At the skewed pose, the instanced render is slightly brighter from the first bounce on; direct lighting alone matches exactly. The gap is a mean of 0.6/255 at 48 segments and 1.4–1.6/255 at 512, smooth or flat-shaded.
-  - The referee packed as an identity instance is byte-identical to it, so the gap comes from where the vertices live, not from the instance plumbing.
-  - **The darker image is the wrong one.** At 512 segments the referee's arm is covered in acne-like speckle, and the instanced arm is a clean matte cylinder like the unrotated part (image below). The baked `from_mesh_bvh_placed` path shows the same darkening, as dark facet stripes at 48 segments.
-  - Most likely cause: f32 rounding of vertices rotated into world space creates spurious secondary-ray self-hits. Keeping vertices in the part's own frame avoids that. **Not root-caused:** a world-space self-hit floor and a robust slab test (Ize 2013) both left the result bit-identical. If it holds, the baked path that `vcad-render --photoreal --gpu` ships for rotated mesh parts has this acne today.
+  - At the skewed pose this test first failed: the referee and the baked `from_mesh_bvh_placed` render came out darker than the instanced one from the first bounce on (mean 0.6/255 at 48 segments, 1.6/255 at 512), with acne-like speckle on the arm. The image below is that failure.
+  - **Root cause: the hit distance, not the vertices.** Möller-Trumbore's `t` from an origin a metre away is not accurate enough on thin triangles. The integrator's `origin + dir * t` landed under the facet, and the bounce ray it spawned there started inside the part. The instanced arm escaped only because its vertices were axis-aligned in its own frame, where the cancellation happens to be exact.
+  - **Fixed** by `refine_triangle_hit` in `brep.wgsl`: slide the origin to the first answer and intersect the facet's plane again, so the leftover error is the size of the correction and not of the ray. All three renders now agree to 0.001/255 at 512 segments, and the test asserts that, at 512.
+  - This was live in `vcad-render --photoreal --gpu` for any rotated mesh part; it is a fix to shipping output, not only to the spike.
 - **`reposing_a_resident_instanced_scene_resets_cleanly`.** Steps: accumulate 16 frames, re-pose, `reset_accumulation`. The result is a new frame 1. Posing back reproduces the original frame 1 byte for byte, which is the "settle when still" contract.
 
-![world-space rotated vertices (left) vs instanced (right), 512 flat segments, 64 spp](2026-12-instance-transforms/rotated-512seg-world-vs-instanced.png)
+![before the fix: world-space rotated vertices (left, speckled) vs instanced (right), 512 flat segments, 64 spp](2026-12-instance-transforms/rotated-512seg-world-vs-instanced.png)
 
 The arm itself renders posed through the instance path. The images are the desk pose at 600×450:
 
@@ -84,14 +84,19 @@ The arm itself renders posed through the instance path. The images are the desk 
 
 **Pre-existing test failures on main:** `gpu_history` (3), `gpu_reprojection` (2) and `retro_ring_mm` (1) fail on this Mac with or without this change. They were checked against the unmodified `brep.wgsl`.
 
+### Follow-ups done after the spike
+
+1. **Partial geometry write in kosm-render.** `ResidentScene::write_geometry(ctx, slab, offset, bytes)`, with a test that a partial write renders the same as a full `update_scene` and that out-of-range, overrunning and unaligned writes are refused.
+   - Commit `b704f9f` on branch `claude/instance-partial-write` of `muni-works/kosm` (local worktree `~/Developer/kosm-instance-write`). **Not pushed**, so vcad's pinned rev does not have it yet.
+   - `arm_bench` uses it behind the `kosm-partial-write` feature. A pose is 816 bytes instead of every slab: **about 0.5 ms** for upload + reset against 12 ms the old way on the same loaded machine (5.4–6.1 ms on a quiet one).
+   - To turn it on for real: push the kosm branch, bump the rev in the workspace `[patch.crates-io]`, delete the feature.
+2. **Triangle hit refinement.** See Evidence above.
+3. **Compact triangle record.** See "Baked scene size".
+
 ### What is still needed (not built)
 
-1. **A partial geometry write in kosm-render.**
-   - `ResidentScene::update_scene` rewrites every slab. On the arm that is 50.8 MB per frame: **5.4–6.1 ms** measured on the M4 Max, and worse on a phone.
-   - The per-frame pose needs only an 816-byte `writeBuffer` into slab 3 at offset 0. A `ResidentScene::write_geometry(slab, offset, bytes)` method is about 10 lines plus a test.
-   - Until it exists, the draft-frame numbers below exclude the upload, and the upload is reported separately.
-2. **Reprojection.** The history and reprojection path reprojects by camera only. While a joint moves, the accumulation must be reset, which is what the prototype does. Moving parts would ghost under temporal reuse. Per-instance motion vectors would be the fix, if a draft stream with history is wanted.
-3. **Smooth normals.** The STL bake carries none, so the parts shade faceted. Baking from GLB or the tessellator's own normals fixes that at zero runtime cost.
+1. **Reprojection.** The history and reprojection path reprojects by camera only. While a joint moves, the accumulation must be reset, which is what the prototype does. Moving parts would ghost under temporal reuse. Per-instance motion vectors would be the fix, if a draft stream with history is wanted.
+2. **Smooth normals.** The STL bake carries none, so the parts shade faceted. Baking from GLB or the tessellator's own normals fixes that at zero runtime cost.
 
 ## 2. Phone budget
 
@@ -111,7 +116,7 @@ Measured with `cargo run --release -p vcad-kernel-raytrace --features gpu --exam
 - The GPU was otherwise idle (IOAccelerator utilisation 3–16%). CPU load average was 7–12 from other sessions, but the run is GPU-bound.
 - Each frame time is submit to `device.poll(wait)`, with no readback, as the median of 60 frames.
 
-| Resolution | Pixels | Draft frame, 1 spp, median (p90) | 64 spp, still | Pose upload, full slab rewrite (see fix 1) |
+| Resolution | Pixels | Draft frame, 1 spp, median (p90) | 64 spp, still | Pose upload, full slab rewrite (old way; ~0.5 ms with the partial write) |
 |---|---|---|---|---|
 | 400×300 | 120k | **14.4 ms** (15.0) | **0.97 s** | 5.4 ms |
 | 600×450 (quarter of 1200×900) | 270k | **32.4 ms** (34.7) | **2.08 s** | 5.5 ms |
@@ -151,13 +156,19 @@ WebGPU needs a secure context. A page served to the phone over a LAN IP gets no 
 
 | Slab | Raw | gzip -9 | brotli -q11 |
 |---|---|---|---|
-| Surfaces (144 B per triangle) | 28.4 MB | 1.82 MB | 1.25 MB |
-| Faces (80 B per triangle) | 15.8 MB | 1.88 MB | 1.30 MB |
-| BVH nodes (48 B each) | 6.5 MB | 1.44 MB | 1.05 MB |
-| **Total** | **50.8 MB** | 5.14 MB | **3.60 MB** |
+| Triangles (64 B each) | 12.6 MB | | |
+| BVH nodes (48 B each) | 6.5 MB | | |
+| **Total** | **19.2 MB** | **3.12 MB** | **2.13 MB** |
+| *Before: BRep layout (surface 144 B + face 80 B + BVH)* | *50.8 MB* | *5.14 MB* | *3.60 MB* |
 | *For scale: the 8 STLs* | *9.9 MB* | *1.97 MB* | |
 
-Each triangle costs 257 bytes resident. The packing reuses the BRep layout: a triangle is a 32-float "surface" plus a trim-less "face". Compression hides that on the wire but not in GPU memory. A dedicated triangle layout would bring this to about 40 B per triangle resident (~8 MB) and give the shader smaller loads: indexed vertices plus a normal per vertex, with no face record. The arm is also mostly analytic (plates, cylinders), so per-link BRep packing could be far smaller. That is not checked here: `GpuScene::from_brep` caps a packed part at 1024 surfaces, and nobody has counted the links' surfaces.
+A mesh triangle used to ride the BRep layout: a 32-float "surface" plus a trim-less "face", 257 bytes with its share of the BVH. It now has its own 64-byte record (`GpuTriangle`: three corners, three octahedral normals in the padding a `vec3` leaves, material, instance) on its own buffer, reached through a new leaf kind, so a mesh scene has no surfaces or faces at all. That is 97 bytes per triangle with the BVH.
+
+- The fifth binding came from folding the hole-loop sizes into the trim-vertex buffer, so the client still owns five and the browser's ten-buffer cap is untouched.
+- The settled arm render differs from the old layout's by a mean of 0.008/255 (octahedral normals and sampling order), one pixel over 24/255.
+- 1.2M triangles now fit a WebGPU-default 128 MiB binding; they did not before.
+- Speed: no measurable change. Interleaved A/B at 600×450 on a loaded machine (load average 43), 64 spp batched: old 3.9 / 4.2 / 3.8 s, new 3.5 / 3.6 / 3.8 s. The integrator's fixed per-pixel cost still dominates. The frame-time table above is from the quiet machine and the old layout.
+- Not done: indexed vertices (roughly halves the triangle buffer again) and a quantised BVH. The arm is also mostly analytic (plates, cylinders), so per-link BRep packing could be far smaller. That is not checked here: `GpuScene::from_brep` caps a packed part at 1024 surfaces, and nobody has counted the links' surfaces.
 
 ## Recommendation: `@vcad/viewer`
 
@@ -182,14 +193,14 @@ Ship **kosm-render's GPU tier compiled to wasm, plus the BRep geometry WGSL, plu
   3. Each frame: FK in JS, write 816 bytes of instance records, reset if the pose changed, render 1 spp.
   4. When still, keep accumulating.
 
-  It needs the partial-write API from fix 1.
+  The partial-write API it needs exists on the kosm branch above.
 - **Before committing to rung 4:**
-  1. Add kosm `write_geometry`.
+  1. Push the kosm `write_geometry` branch and bump vcad's pin. (Written; not pushed.)
   2. Profile the integrator's fixed ~100 ns per pixel, or add a draft kernel.
-  3. Switch to a compact triangle layout.
+  3. ~~Switch to a compact triangle layout.~~ Done.
   4. Build the viewer page once and measure on a real phone over HTTPS.
 
-  Items 1 and 4 are small. Item 2 is the unknown that decides whether live joint drag feels good on a phone.
+  Item 4 is small. Item 2 is the unknown that decides whether live joint drag feels good on a phone.
 
 ## Reproduce
 
