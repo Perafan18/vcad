@@ -138,3 +138,69 @@ fn through_vias_only_never_lays_a_blind_via() {
         );
     }
 }
+
+fn plane(net: &str, layer: PcbLayer) -> Zone {
+    Zone {
+        outline: vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(40.0, 0.0),
+            Vec2::new(40.0, 20.0),
+            Vec2::new(0.0, 20.0),
+        ],
+        holes: vec![],
+        net: net.into(),
+        layer,
+        clearance: 0.2,
+        min_area: 0.0,
+        fill_type: ZoneFillType::Solid,
+        thermal_relief: ThermalReliefStyle::Relief,
+        thermal_gap: None,
+        thermal_spoke_width: None,
+        priority: 0,
+    }
+}
+
+/// Plane drops (stitching + plane access) on a through-only board are
+/// through vias too: front and back SMD pads on GND (In1) and VCC (In2)
+/// planes once got F-In1 / In2-B microvias and In1-B / F-In2 blind vias.
+#[test]
+fn through_vias_only_plane_drops_are_through() {
+    let mut pcb = board();
+    for n in ["GND", "VCC"] {
+        pcb.nets.push(Net {
+            id: n.into(),
+            name: n.into(),
+        });
+    }
+    let back = |r: &str, x: f64, y: f64, net: &str| {
+        let mut f = fp(r, x, y, pad("1", 0.8, 0.8, net));
+        f.front = false;
+        f.pads[0].layers = vec![PcbLayer::BCu];
+        f
+    };
+    pcb.footprints = vec![
+        fp("G1", 6.0, 5.0, pad("1", 0.8, 0.8, "GND")),
+        fp("G2", 30.0, 15.0, pad("1", 0.8, 0.8, "GND")),
+        fp("V1", 12.0, 15.0, pad("1", 0.8, 0.8, "VCC")),
+        back("G3", 20.0, 5.0, "GND"),
+        back("V2", 34.0, 5.0, "VCC"),
+        back("V3", 8.0, 10.0, "VCC"),
+    ];
+    pcb.zones = vec![plane("GND", PcbLayer::In1Cu), plane("VCC", PcbLayer::In2Cu)];
+    let opts = RouteOptions {
+        through_vias_only: true,
+        ..Default::default()
+    };
+    let r = route_all_with_opts(&pcb, 0.2, &[], &opts);
+    assert!(r.vias.len() >= 6, "every plane pad drops a via: {:?}", r.vias);
+    for v in &r.vias {
+        let span = [v.start_layer, v.end_layer];
+        assert!(
+            span.contains(&PcbLayer::FCu) && span.contains(&PcbLayer::BCu),
+            "{} via {:?}..{:?} on a through-only board",
+            v.net,
+            v.start_layer,
+            v.end_layer
+        );
+    }
+}

@@ -49,7 +49,8 @@ pub fn set_through_vias_only(on: bool) {
     THROUGH_VIAS_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn through_only() -> bool {
+/// Whether the router is restricted to through vias (see [`set_through_vias_only`]).
+pub(crate) fn through_only() -> bool {
     THROUGH_VIAS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
 }
 

@@ -36,6 +36,10 @@ pub fn span_catalog(pcb: &Pcb) -> Vec<Span> {
         return Vec::new();
     }
     let mut v = vec![(cu[0], cu[n - 1])];
+    // Through-only boards (the default): plane access drops through vias too.
+    if crate::router::maze::through_only() {
+        return v;
+    }
     if n >= 4 {
         v.push((cu[0], cu[1]));
         v.push((cu[n - 2], cu[n - 1]));

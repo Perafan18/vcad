@@ -561,7 +561,7 @@ fn route_all_once(
     // inside the net's own plane, so pairs and signals route around nothing
     // they could have used. Committed as fixed board copper before every
     // other pass; the stitch passes skip the pads it served.
-    let micro_fan = if !planes.is_empty() && planned_microvia_fanout() {
+    let micro_fan = if !planes.is_empty() && planned_microvia_fanout() && !super::maze::through_only() {
         plan_microvia_fanout(pcb, &planes, nets_filter)
     } else {
         Vec::new()
@@ -1777,7 +1777,7 @@ fn route_pass(
 
     // Ring-by-ring BGA escape on microvias (opt-in `VCAD_RING_ESCAPE=1`),
     // after the coupled pairs and before the singles: see `ring_escape`.
-    if ring_escape_on() {
+    if ring_escape_on() && !super::maze::through_only() {
         let esc = ring_escape(&mut session, pcb, &placed, width, nets_filter);
         placed.extend(esc);
     }
@@ -3888,6 +3888,11 @@ fn stitch_spans<'a>(
     through_first: bool,
 ) -> Vec<&'a [PcbLayer]> {
     let full: &[PcbLayer] = copper;
+    // Through-only boards (the default): a plane drop is a through via,
+    // checked for clearance on every layer it crosses.
+    if super::maze::through_only() {
+        return vec![full];
+    }
     let pi = copper.iter().position(|&l| l == pad_layer);
     let short = pi.and_then(|pi| {
         planes
