@@ -825,8 +825,15 @@ fn trace_debug(origin: vec3<f32>, dir: vec3<f32>) -> RayHit {
 
 // BVH traversal
 fn trace_bvh(origin: vec3<f32>, dir: vec3<f32>) -> RayHit {
+    return trace_bvh_from(0u, origin, dir, MAX_T);
+}
+
+// Walk the tree rooted at `root`, keeping only hits nearer than `t_max`.
+// An instanced scene calls this once per instance with the ray already in
+// that instance's frame (see `trace_instanced`).
+fn trace_bvh_from(root: u32, origin: vec3<f32>, dir: vec3<f32>, t_max: f32) -> RayHit {
     var best_hit: RayHit;
-    best_hit.t = MAX_T;
+    best_hit.t = t_max;
     best_hit.face_idx = 0xFFFFFFFFu;
 
     let inv_dir = 1.0 / dir;
@@ -838,7 +845,7 @@ fn trace_bvh(origin: vec3<f32>, dir: vec3<f32>) -> RayHit {
     // Stack-based traversal
     var stack: array<u32, 32>;
     var stack_ptr = 0;
-    stack[0] = 0u; // Root node
+    stack[0] = root;
     stack_ptr = 1;
 
     while stack_ptr > 0 {
@@ -1015,15 +1022,68 @@ fn compute_tangent(hit: RayHit) -> vec3<f32> {
 
 // The renderer's names for the four accessors it calls on a hit.
 fn trace_scene(origin: vec3<f32>, dir: vec3<f32>) -> RayHit {
+    if bvh_nodes[0].is_leaf == NODE_INSTANCED {
+        return trace_instanced(origin, dir);
+    }
     return trace_bvh(origin, dir);
 }
 
+// ─── rigid instances (see `gpu/instanced.rs` for the record layout) ───────
+
+const NODE_INSTANCED: u32 = 2u;
+
+// World -> local for instance `i`, as the three rows of a 3x4 matrix.
+fn instance_rows(i: u32) -> array<vec4<f32>, 3> {
+    let m = bvh_nodes[2u + 2u * i];
+    let r2 = vec4<f32>(
+        bitcast<f32>(m.left_or_first),
+        bitcast<f32>(m.right_or_count),
+        bitcast<f32>(m.is_leaf),
+        bitcast<f32>(m._pad),
+    );
+    return array<vec4<f32>, 3>(m.aabb_min, m.aabb_max, r2);
+}
+
+fn trace_instanced(origin: vec3<f32>, dir: vec3<f32>) -> RayHit {
+    var best: RayHit;
+    best.t = MAX_T;
+    best.face_idx = 0xFFFFFFFFu;
+    let inv_dir = 1.0 / dir;
+    let n = bvh_nodes[0].left_or_first;
+    for (var i = 0u; i < n; i++) {
+        let rec = bvh_nodes[1u + 2u * i];
+        let tr = intersect_aabb(origin, inv_dir, rec.aabb_min.xyz, rec.aabb_max.xyz);
+        if tr.y < 0.0 || tr.x > tr.y || tr.x > best.t {
+            continue;
+        }
+        let r = instance_rows(i);
+        // Rigid, and the direction is not renormalised: `t` means the same
+        // distance in both frames, so hits compare across instances as-is.
+        let lo = vec3<f32>(dot(r[0].xyz, origin) + r[0].w, dot(r[1].xyz, origin) + r[1].w, dot(r[2].xyz, origin) + r[2].w);
+        let ld = vec3<f32>(dot(r[0].xyz, dir), dot(r[1].xyz, dir), dot(r[2].xyz, dir));
+        let hit = trace_bvh_from(rec.left_or_first, lo, ld, best.t);
+        if hit.face_idx != 0xFFFFFFFFu {
+            best = hit;
+        }
+    }
+    return best;
+}
+
+// Local -> world for a direction: the transpose of the rigid inverse.
+fn instance_to_world_dir(hit: RayHit, v: vec3<f32>) -> vec3<f32> {
+    if bvh_nodes[0].is_leaf != NODE_INSTANCED {
+        return v;
+    }
+    let r = instance_rows(faces[hit.face_idx]._pad2_1);
+    return r[0].xyz * v.x + r[1].xyz * v.y + r[2].xyz * v.z;
+}
+
 fn hit_normal(hit: RayHit) -> vec3<f32> {
-    return compute_normal(hit);
+    return instance_to_world_dir(hit, compute_normal(hit));
 }
 
 fn hit_tangent(hit: RayHit) -> vec3<f32> {
-    return compute_tangent(hit);
+    return instance_to_world_dir(hit, compute_tangent(hit));
 }
 
 // Index into the renderer's `materials` binding for the face that was hit.

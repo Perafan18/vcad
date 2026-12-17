@@ -602,7 +602,7 @@ fn place_aabb(node: &mut GpuBvhNode, t: &vcad_kernel_math::Transform) {
     node.aabb_max = [max[0], max[1], max[2], 0.0];
 }
 
-fn studio_lights_for_bvh(bvh_nodes: &[GpuBvhNode]) -> Vec<GpuAreaLight> {
+pub(super) fn studio_lights_for_bvh(bvh_nodes: &[GpuBvhNode]) -> Vec<GpuAreaLight> {
     let Some(root) = bvh_nodes.first() else {
         return Vec::new();
     };
