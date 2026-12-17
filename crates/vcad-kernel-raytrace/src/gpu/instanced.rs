@@ -26,8 +26,8 @@
 //!
 //! A non-instanced scene's node 0 is a real root with `is_leaf` 0 or 1, so
 //! the shader tells the two apart by node 0 alone and the old path is
-//! untouched. Each face records its instance in `GpuFace::_pad2[0]`, which is
-//! how `hit_normal` finds the rotation back to world without widening
+//! untouched. Each face records its instance in `GpuFace::_pad2[0]` and each
+//! mesh triangle in `GpuTriangle::instance`, which is how `hit_normal` finds the rotation back to world without widening
 //! `RayHit` (that struct belongs to kosm-render).
 //!
 //! Instances are walked linearly. At the eight links of an arm a top-level
@@ -36,7 +36,7 @@
 
 use vcad_kernel_math::{Point3, Transform, Vec3};
 
-use super::buffers::{GpuBvhNode, GpuScene};
+use super::buffers::{GpuBvhNode, GpuScene, NODE_LEAF_TRIANGLES};
 
 /// Which geometry slab the instance records are at the front of (the BVH
 /// nodes: third of the five `GpuGeometry::slabs`).
@@ -60,7 +60,7 @@ impl GpuScene {
             materials: Vec::new(),
             bvh_nodes: vec![GpuBvhNode::zeroed_node(); header_len as usize],
             trim_verts: Vec::new(),
-            inner_loop_descs: Vec::new(),
+            triangles: Vec::new(),
             face_index_map: std::collections::HashMap::new(),
             environment: None,
             lights: Vec::new(),
@@ -74,7 +74,7 @@ impl GpuScene {
             let material_offset = out.materials.len() as u32;
             let node_offset = out.bvh_nodes.len() as u32;
             let trim_offset = out.trim_verts.len() as u32;
-            let desc_offset = out.inner_loop_descs.len() as u32;
+            let tri_offset = out.triangles.len() as u32;
 
             out.bvh_nodes[1 + 2 * i].left_or_first = node_offset;
             out.faces.extend(part.faces.iter().map(|f| {
@@ -83,7 +83,7 @@ impl GpuScene {
                 f.material_idx += material_offset;
                 f.trim_start += trim_offset;
                 f.inner_start += trim_offset;
-                f.inner_desc_start += desc_offset;
+                f.inner_desc_start += trim_offset;
                 f._pad2[0] = i as u32;
                 f
             }));
@@ -91,6 +91,8 @@ impl GpuScene {
                 let mut nd = *nd;
                 if nd.is_leaf == 1 {
                     nd.left_or_first += face_offset;
+                } else if nd.is_leaf == NODE_LEAF_TRIANGLES {
+                    nd.left_or_first += tri_offset;
                 } else {
                     nd.left_or_first += node_offset;
                     nd.right_or_count += node_offset;
@@ -100,7 +102,12 @@ impl GpuScene {
             out.surfaces.extend(part.surfaces);
             out.materials.extend(part.materials);
             out.trim_verts.extend(part.trim_verts);
-            out.inner_loop_descs.extend(part.inner_loop_descs);
+            out.triangles.extend(part.triangles.iter().map(|t| {
+                let mut t = *t;
+                t.material_idx += material_offset;
+                t.instance = i as u32;
+                t
+            }));
             if out.environment.is_none() {
                 out.environment = part.environment;
             }

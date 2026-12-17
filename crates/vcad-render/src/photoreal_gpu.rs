@@ -373,7 +373,7 @@ fn rasterize(
         eprintln!(
             "--gpu scene: {} parts, {} triangles, {} bvh nodes, depth {}, {} lights, env {}",
             scene.objects.len(),
-            gpu_scene.surfaces.len(),
+            gpu_scene.triangles.len(),
             gpu_scene.bvh_nodes.len(),
             gpu_scene.bvh_depth(),
             gpu_scene.lights.len(),

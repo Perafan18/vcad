@@ -40,7 +40,45 @@ struct GpuBvhNode {
 @group(0) @binding(2) var<storage, read> faces: array<GpuFace>;
 @group(0) @binding(3) var<storage, read> bvh_nodes: array<GpuBvhNode>;
 @group(0) @binding(4) var<storage, read> trim_verts: array<vec2<f32>>;
-@group(0) @binding(5) var<storage, read> inner_loop_descs: array<u32>;
+@group(0) @binding(5) var<storage, read> triangles: array<GpuTriangle>;
+
+// A mesh triangle: 64 bytes. Layout must match `GpuTriangle` in buffers.rs
+// (each normal sits in the 4 bytes a vec3 leaves before the next one).
+struct GpuTriangle {
+    v0: vec3<f32>,
+    n0: u32,
+    v1: vec3<f32>,
+    n1: u32,
+    v2: vec3<f32>,
+    n2: u32,
+    material_idx: u32,
+    instance: u32,
+    flags: u32,
+    _pad: u32,
+}
+
+const TRIANGLE_HAS_NORMALS: u32 = 1u;
+// `is_leaf` of a BVH leaf whose range indexes `triangles`, not `faces`.
+const NODE_LEAF_TRIANGLES: u32 = 3u;
+// Set in `RayHit.face_idx` when the hit is `triangles[face_idx & ~TRI_BIT]`.
+// The miss and ground sentinels have it set too; they are checked first.
+const TRI_BIT: u32 = 0x80000000u;
+
+fn hit_is_triangle(hit: RayHit) -> bool {
+    return (hit.face_idx & TRI_BIT) != 0u && hit.face_idx < 0xFFFFFFFEu;
+}
+
+// Inverse of `oct_encode` in buffers.rs: two snorm16 octahedral coordinates.
+// Named apart from the integrator's own `oct_decode` (same packing) so this
+// module does not lean on a helper that is not part of the geometry contract.
+fn tri_normal(bits: u32) -> vec3<f32> {
+    let e = unpack2x16snorm(bits);
+    var v = vec3<f32>(e, 1.0 - abs(e.x) - abs(e.y));
+    let t = max(-v.z, 0.0);
+    v.x += select(t, -t, v.x >= 0.0);
+    v.y += select(t, -t, v.y >= 0.0);
+    return normalize(v);
+}
 
 // Ray-surface intersection functions
 
@@ -543,13 +581,20 @@ fn intersect_torus(origin: vec3<f32>, dir: vec3<f32>, params: array<f32, 32>) ->
 // Returns barycentrics in `uv`, which `compute_normal` then interpolates the
 // vertex normals with. `hit.uv` is (u, v); the third weight is 1 - u - v.
 fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, params: array<f32, 32>) -> RayHit {
+    return intersect_tri(
+        origin,
+        dir,
+        vec3<f32>(params[0], params[1], params[2]),
+        vec3<f32>(params[3], params[4], params[5]),
+        vec3<f32>(params[6], params[7], params[8]),
+    );
+}
+
+// Möller-Trumbore. `uv` comes back as the barycentrics of v1 and v2.
+fn intersect_tri(origin: vec3<f32>, dir: vec3<f32>, v0: vec3<f32>, v1: vec3<f32>, v2: vec3<f32>) -> RayHit {
     var hit: RayHit;
     hit.t = MAX_T;
     hit.face_idx = 0xFFFFFFFFu;
-
-    let v0 = vec3<f32>(params[0], params[1], params[2]);
-    let v1 = vec3<f32>(params[3], params[4], params[5]);
-    let v2 = vec3<f32>(params[6], params[7], params[8]);
 
     let e1 = v1 - v0;
     let e2 = v2 - v0;
@@ -723,7 +768,7 @@ fn point_in_periodic_face(uv: vec2<f32>, face: GpuFace) -> bool {
     }
     var inner_offset = face.inner_start;
     for (var loop_idx = 0u; loop_idx < face.inner_loop_count; loop_idx++) {
-        let loop_size = inner_loop_descs[face.inner_desc_start + loop_idx];
+        let loop_size = bitcast<u32>(trim_verts[face.inner_desc_start + loop_idx].x);
         if loop_size >= 3u && in_polygon_any_branch(uv, inner_offset, loop_size, face.trim_flags) {
             return false;
         }
@@ -787,7 +832,7 @@ fn point_in_face(uv: vec2<f32>, face_idx: u32) -> bool {
     if face.inner_loop_count > 0u {
         var inner_offset = face.inner_start;
         for (var loop_idx = 0u; loop_idx < face.inner_loop_count; loop_idx++) {
-            let loop_size = inner_loop_descs[face.inner_desc_start + loop_idx];
+            let loop_size = bitcast<u32>(trim_verts[face.inner_desc_start + loop_idx].x);
             if loop_size >= 3u {
                 let inner_winding = winding_number_polygon(uv, inner_offset, loop_size);
                 if inner_winding != 0 {
@@ -843,13 +888,23 @@ fn refine_triangle_hit(origin: vec3<f32>, dir: vec3<f32>, hit: RayHit) -> RayHit
     if hit.face_idx == 0xFFFFFFFFu {
         return hit;
     }
-    let surface = surfaces[faces[hit.face_idx].surface_idx];
-    if surface.surface_type != SURFACE_TRIANGLE {
-        return hit;
+    var v0: vec3<f32>;
+    var v1: vec3<f32>;
+    var v2: vec3<f32>;
+    if hit_is_triangle(hit) {
+        let tri = triangles[hit.face_idx & ~TRI_BIT];
+        v0 = tri.v0;
+        v1 = tri.v1;
+        v2 = tri.v2;
+    } else {
+        let surface = surfaces[faces[hit.face_idx].surface_idx];
+        if surface.surface_type != SURFACE_TRIANGLE {
+            return hit;
+        }
+        v0 = vec3<f32>(surface.params[0], surface.params[1], surface.params[2]);
+        v1 = vec3<f32>(surface.params[3], surface.params[4], surface.params[5]);
+        v2 = vec3<f32>(surface.params[6], surface.params[7], surface.params[8]);
     }
-    let v0 = vec3<f32>(surface.params[0], surface.params[1], surface.params[2]);
-    let v1 = vec3<f32>(surface.params[3], surface.params[4], surface.params[5]);
-    let v2 = vec3<f32>(surface.params[6], surface.params[7], surface.params[8]);
     let n = cross(v1 - v0, v2 - v0);
     let denom = dot(n, dir);
     if abs(denom) < 1e-30 {
@@ -907,6 +962,16 @@ fn trace_bvh_from(root: u32, origin: vec3<f32>, dir: vec3<f32>, t_max: f32) -> R
                     }
                 }
             }
+        } else if node.is_leaf == NODE_LEAF_TRIANGLES {
+            for (var i = 0u; i < node.right_or_count; i++) {
+                let tri_idx = node.left_or_first + i;
+                let tri = triangles[tri_idx];
+                let hit = intersect_tri(origin, dir, tri.v0, tri.v1, tri.v2);
+                if hit.t < best_hit.t && hit.t > t_floor {
+                    best_hit = hit;
+                    best_hit.face_idx = tri_idx | TRI_BIT;
+                }
+            }
         } else {
             // Internal node: push children
             if stack_ptr < 31 {
@@ -927,6 +992,23 @@ fn trace_bvh_from(root: u32, origin: vec3<f32>, dir: vec3<f32>, t_max: f32) -> R
 
 // Compute surface normal at hit point
 fn compute_normal(hit: RayHit) -> vec3<f32> {
+    if hit_is_triangle(hit) {
+        let tri = triangles[hit.face_idx & ~TRI_BIT];
+        // Geometric normal; non-zero because `Bvh::build_mesh` drops
+        // zero-area triangles. Smooth shading blends the vertex normals,
+        // falling back when there are none or the blend cancels — the same
+        // two fallbacks `TriMesh::intersect` has on the CPU.
+        var n = cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
+        if (tri.flags & TRIANGLE_HAS_NORMALS) != 0u {
+            let u = hit.uv.x;
+            let v = hit.uv.y;
+            let blended = tri_normal(tri.n0) * (1.0 - u - v) + tri_normal(tri.n1) * u + tri_normal(tri.n2) * v;
+            if length(blended) > 1e-6 {
+                n = blended;
+            }
+        }
+        return normalize(n);
+    }
     let face = faces[hit.face_idx];
     let surface = surfaces[face.surface_idx];
 
@@ -1046,6 +1128,11 @@ fn compute_normal(hit: RayHit) -> vec3<f32> {
 // is degenerate. Thin wrapper: the maths lives in `surface_dpdu` (surface.wgsl)
 // so it can be driven directly by the parity harness.
 fn compute_tangent(hit: RayHit) -> vec3<f32> {
+    if hit_is_triangle(hit) {
+        // A mesh has no parameterisation to follow; the zero vector selects
+        // the integrator's arbitrary frame, as `surface_dpdu` does for type 7.
+        return vec3<f32>(0.0);
+    }
     let face = faces[hit.face_idx];
     let surface = surfaces[face.surface_idx];
     return surface_dpdu(surface.surface_type, surface.params, hit.uv);
@@ -1107,7 +1194,13 @@ fn instance_to_world_dir(hit: RayHit, v: vec3<f32>) -> vec3<f32> {
     if bvh_nodes[0].is_leaf != NODE_INSTANCED {
         return v;
     }
-    let r = instance_rows(faces[hit.face_idx]._pad2_1);
+    var instance: u32;
+    if hit_is_triangle(hit) {
+        instance = triangles[hit.face_idx & ~TRI_BIT].instance;
+    } else {
+        instance = faces[hit.face_idx]._pad2_1;
+    }
+    let r = instance_rows(instance);
     return r[0].xyz * v.x + r[1].xyz * v.y + r[2].xyz * v.z;
 }
 
@@ -1121,10 +1214,16 @@ fn hit_tangent(hit: RayHit) -> vec3<f32> {
 
 // Index into the renderer's `materials` binding for the face that was hit.
 fn hit_material_index(hit: RayHit) -> u32 {
+    if hit_is_triangle(hit) {
+        return triangles[hit.face_idx & ~TRI_BIT].material_idx;
+    }
     return faces[hit.face_idx].material_idx;
 }
 
 // 0 = forward, 1 = reversed. Only the orientation debug mode reads it.
 fn hit_orientation(hit: RayHit) -> u32 {
+    if hit_is_triangle(hit) {
+        return 0u;
+    }
     return faces[hit.face_idx].orientation;
 }

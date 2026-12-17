@@ -240,16 +240,9 @@ fn mesh_render_matches_cpu_reference() {
     let bvh = Arc::new(Bvh::build_mesh(&mesh));
     let scene = GpuScene::from_mesh(&mesh).expect("mesh scene builds");
 
-    // Every triangle became one surface and one face.
-    assert_eq!(
-        scene.surfaces.len(),
-        scene.faces.len(),
-        "mesh scenes carry one surface per face"
-    );
-    assert!(
-        scene.surfaces.iter().all(|s| s.is_gpu_traceable()),
-        "a packed triangle must be traceable, or every mesh hit is a miss"
-    );
+    // Every triangle became one compact record, and nothing else.
+    assert_eq!(scene.triangles.len(), mesh.indices.len() / 3);
+    assert!(scene.surfaces.is_empty() && scene.faces.is_empty());
 
     let (w, h) = (64u32, 64u32);
     let spp = 64;
@@ -402,6 +395,19 @@ fn merged_brep_and_mesh_scene_shows_both() {
     // The merge must have kept every surface traceable and every face
     // pointing at a surface that exists.
     assert!(scene.surfaces.iter().all(|s| s.is_gpu_traceable()));
+    assert!(!scene.surfaces.is_empty() && !scene.triangles.is_empty());
+    // Both kinds of leaf survive the merge, each addressing its own array.
+    for n in &scene.bvh_nodes {
+        let end = (n.left_or_first + n.right_or_count) as usize;
+        match n.is_leaf {
+            1 => assert!(end <= scene.faces.len(), "face leaf runs past the faces"),
+            3 => assert!(
+                end <= scene.triangles.len(),
+                "triangle leaf runs past the triangles"
+            ),
+            _ => {}
+        }
+    }
     assert!(
         scene
             .faces
@@ -493,11 +499,11 @@ fn bench_mesh_gpu_vs_cpu() {
     let build = t_build.elapsed();
 
     let surface_mb =
-        scene.surfaces.len() * std::mem::size_of::<vcad_kernel_raytrace::gpu::GpuSurface>();
+        scene.triangles.len() * std::mem::size_of::<vcad_kernel_raytrace::gpu::GpuTriangle>();
     eprintln!(
-        "[bench] {tris} triangles -> {} surfaces / {} faces / {} BVH nodes, \
-         {:.1} MB of surface buffer, scene build {:?}",
-        scene.surfaces.len(),
+        "[bench] {tris} triangles -> {} records / {} faces / {} BVH nodes, \
+         {:.1} MB of triangle buffer, scene build {:?}",
+        scene.triangles.len(),
         scene.faces.len(),
         scene.bvh_nodes.len(),
         surface_mb as f64 / (1024.0 * 1024.0),

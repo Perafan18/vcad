@@ -1,7 +1,7 @@
 //! `GpuScene` as a kosm-render geometry module.
 //!
-//! Five storage buffers — surfaces, faces, BVH nodes, trim vertices, inner
-//! loop descriptors — bound at 1..=5, and `brep.wgsl` implementing
+//! Five storage buffers — surfaces, faces, BVH nodes, trim vertices (with the
+//! inner-loop sizes folded in), mesh triangles — bound at 1..=5, and `brep.wgsl` implementing
 //! `trace_scene` / `hit_normal` / `hit_tangent` / `hit_material_index` /
 //! `hit_orientation` over them. See `kosm_render::gpu::geometry` for the
 //! contract and the binding split.
@@ -48,8 +48,8 @@ impl GpuGeometry for GpuScene {
                 bytes: slice_or_pad(&self.trim_verts),
             },
             GeometrySlab {
-                label: "Inner Loop Descs",
-                bytes: slice_or_pad(&self.inner_loop_descs),
+                label: "Triangles",
+                bytes: slice_or_pad(&self.triangles),
             },
         ]
     }

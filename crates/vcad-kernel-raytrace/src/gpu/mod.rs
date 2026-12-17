@@ -12,8 +12,9 @@ mod instanced;
 pub mod shaders;
 
 pub use buffers::{
-    GpuBvhNode, GpuFace, GpuScene, GpuSceneError, GpuSurface, GpuVec2, MAX_BVH_NODES, MAX_FACES,
-    MAX_INNER_LOOPS, MAX_SURFACES, MAX_TRIM_VERTS, SURFACE_TYPE_TRIANGLE, TRIM_PERIODIC_U,
+    oct_decode, oct_encode, GpuBvhNode, GpuFace, GpuScene, GpuSceneError, GpuSurface, GpuTriangle,
+    GpuVec2, MAX_BVH_NODES, MAX_FACES, MAX_INNER_LOOPS, MAX_SURFACES, MAX_TRIM_VERTS,
+    NODE_LEAF_TRIANGLES, SURFACE_TYPE_TRIANGLE, TRIANGLE_HAS_NORMALS, TRIM_PERIODIC_U,
     TRIM_PERIODIC_V, TRIM_WHOLE,
 };
 pub use geometry::BrepGeometry;

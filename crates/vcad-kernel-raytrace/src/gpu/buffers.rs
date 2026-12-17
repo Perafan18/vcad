@@ -294,6 +294,125 @@ const SURFACE_TYPE_TORUS: u32 = 4;
 /// those, so it gets its own code and the mapping stays honest.
 pub const SURFACE_TYPE_TRIANGLE: u32 = 7;
 
+/// A mesh triangle, packed for the shader: 64 bytes.
+///
+/// Mesh parts used to ride the BRep layout — a 144-byte [`GpuSurface`] plus
+/// an 80-byte [`GpuFace`] per triangle. This is the dedicated record: three
+/// corners, three octahedral-encoded shading normals in the slots a `vec3`
+/// leaves spare, and the two indices a hit needs. Layout must match
+/// `GpuTriangle` in `brep.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct GpuTriangle {
+    /// First corner.
+    pub v0: [f32; 3],
+    /// Shading normal at `v0`, [`oct_encode`]d.
+    pub n0: u32,
+    /// Second corner.
+    pub v1: [f32; 3],
+    /// Shading normal at `v1`.
+    pub n1: u32,
+    /// Third corner.
+    pub v2: [f32; 3],
+    /// Shading normal at `v2`.
+    pub n2: u32,
+    /// Index into the material array.
+    pub material_idx: u32,
+    /// Instance this triangle belongs to (see `gpu/instanced.rs`); 0 in a
+    /// scene that is not instanced.
+    pub instance: u32,
+    /// [`TRIANGLE_HAS_NORMALS`] when `n0..n2` are real. Without it the shader
+    /// takes the geometric normal — the same fallback the CPU tracer takes.
+    pub flags: u32,
+    /// Padding to 64 bytes.
+    pub _pad: u32,
+}
+
+/// [`GpuTriangle::flags`]: the three packed normals are real.
+pub const TRIANGLE_HAS_NORMALS: u32 = 1;
+
+/// `GpuBvhNode::is_leaf` value for a leaf whose range indexes `triangles`
+/// rather than `faces`.
+pub const NODE_LEAF_TRIANGLES: u32 = 3;
+
+/// A unit vector as two signed 16-bit octahedral coordinates in one `u32`
+/// (x low, y high), the packing WGSL's `unpack2x16snorm` reads.
+pub fn oct_encode(n: [f32; 3]) -> u32 {
+    let l1 = n[0].abs() + n[1].abs() + n[2].abs();
+    if l1.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return 0;
+    }
+    let (mut x, mut y) = (n[0] / l1, n[1] / l1);
+    if n[2] < 0.0 {
+        let (ox, oy) = (x, y);
+        x = (1.0 - oy.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
+        y = (1.0 - ox.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+    }
+    let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
+    q(x) | (q(y) << 16)
+}
+
+/// Inverse of [`oct_encode`], normalised. Mirrors `oct_decode` in `brep.wgsl`.
+pub fn oct_decode(bits: u32) -> [f32; 3] {
+    let x = (bits & 0xFFFF) as u16 as i16 as f32 / 32767.0;
+    let y = (bits >> 16) as u16 as i16 as f32 / 32767.0;
+    let z = 1.0 - x.abs() - y.abs();
+    let t = (-z).max(0.0);
+    let x = x + if x >= 0.0 { -t } else { t };
+    let y = y + if y >= 0.0 { -t } else { t };
+    let len = (x * x + y * y + z * z).sqrt();
+    [x / len, y / len, z / len]
+}
+
+impl GpuTriangle {
+    /// Pack one flattened BVH triangle. Material and instance are 0; the
+    /// scene builders set them.
+    pub fn new(tri: &crate::bvh::FlatTriangle) -> Self {
+        let [v0, v1, v2] = tri.positions;
+        let (n, flags) = match &tri.normals {
+            Some(n) => (n.map(oct_encode), TRIANGLE_HAS_NORMALS),
+            None => ([0; 3], 0),
+        };
+        Self {
+            v0,
+            n0: n[0],
+            v1,
+            n1: n[1],
+            v2,
+            n2: n[2],
+            material_idx: 0,
+            instance: 0,
+            flags,
+            _pad: 0,
+        }
+    }
+
+    /// The same triangle, rigidly placed by `to_world`.
+    #[must_use]
+    pub fn placed(&self, to_world: &vcad_kernel_math::Transform) -> Self {
+        use vcad_kernel_math::{Point3, Vec3};
+        let point = |p: [f32; 3]| {
+            let q = to_world.apply_point(&Point3::new(p[0] as f64, p[1] as f64, p[2] as f64));
+            [q.x as f32, q.y as f32, q.z as f32]
+        };
+        let normal = |bits: u32| {
+            let n = oct_decode(bits);
+            let w = to_world.apply_normal(&Vec3::new(n[0] as f64, n[1] as f64, n[2] as f64));
+            oct_encode([w.x as f32, w.y as f32, w.z as f32])
+        };
+        let mut out = *self;
+        out.v0 = point(self.v0);
+        out.v1 = point(self.v1);
+        out.v2 = point(self.v2);
+        if self.flags & TRIANGLE_HAS_NORMALS != 0 {
+            out.n0 = normal(self.n0);
+            out.n1 = normal(self.n1);
+            out.n2 = normal(self.n2);
+        }
+        out
+    }
+}
+
 /// GPU-compatible face representation.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -316,7 +435,8 @@ pub struct GpuFace {
     pub inner_count: u32,
     /// Number of inner loops (holes).
     pub inner_loop_count: u32,
-    /// Start index in inner_loop_descs for this face's inner loop sizes.
+    /// Start index in `trim_verts` of this face's inner loop sizes (one
+    /// [`GpuVec2::loop_size`] element per hole).
     pub inner_desc_start: u32,
     /// Index into material array.
     pub material_idx: u32,
@@ -363,6 +483,19 @@ pub struct GpuVec2 {
     pub y: f32,
 }
 
+impl GpuVec2 {
+    /// An inner-loop size stored among the trim vertices: the count's bits
+    /// in `x`, read back in the shader with `bitcast<u32>`. Small integers
+    /// are denormal floats, which survive an upload untouched because
+    /// nothing ever does arithmetic on them.
+    pub fn loop_size(count: u32) -> Self {
+        Self {
+            x: f32::from_bits(count),
+            y: 0.0,
+        }
+    }
+}
+
 /// Maximum inner loop descriptors.
 #[allow(dead_code)]
 pub const MAX_INNER_LOOPS: usize = 8192;
@@ -378,11 +511,15 @@ pub struct GpuScene {
     pub materials: Vec<GpuMaterial>,
     /// BVH nodes.
     pub bvh_nodes: Vec<GpuBvhNode>,
-    /// Trim loop vertices (UV coordinates) - outer and inner loops.
+    /// Trim loop vertices (UV coordinates) - outer and inner loops - and,
+    /// after each face's inner vertices, that face's inner-loop sizes: one
+    /// element per hole, the vertex count bit-cast into `x`
+    /// ([`GpuVec2::loop_size`]). They used to have a buffer of their own;
+    /// folding them in here is what freed a binding for `triangles`.
     pub trim_verts: Vec<GpuVec2>,
-    /// Inner loop descriptors: (start_offset, vertex_count) relative to face's inner_start.
-    /// Stored as pairs of u32: [start0, count0, start1, count1, ...]
-    pub inner_loop_descs: Vec<u32>,
+    /// Mesh triangles, in BVH leaf order: a [`NODE_LEAF_TRIANGLES`] leaf's
+    /// `(first, count)` indexes this.
+    pub triangles: Vec<GpuTriangle>,
     /// Mapping from FaceId to GPU face index.
     pub face_index_map: std::collections::HashMap<FaceId, u32>,
     /// Optional lat-long HDR environment. `None` uses the analytic studio
@@ -703,7 +840,6 @@ impl GpuScene {
         let mut faces = Vec::with_capacity(bvh_faces.len());
         let mut face_index_map = std::collections::HashMap::new();
         let mut trim_verts = Vec::new();
-        let mut inner_loop_descs = Vec::new();
 
         for (gpu_idx, &face_id) in bvh_faces.iter().enumerate() {
             let face = &brep.topology.faces[face_id];
@@ -787,7 +923,7 @@ impl GpuScene {
 
             // Extract inner loops (holes)
             let inner_start = trim_verts.len() as u32;
-            let inner_desc_start = inner_loop_descs.len() as u32;
+            let mut loop_sizes = Vec::new();
             let mut inner_count = 0u32;
             let inner_loops = match periodic {
                 Some(p) => p.holes,
@@ -808,7 +944,7 @@ impl GpuScene {
                 );
                 let _ = loop_idx; // Silence unused warning in non-WASM builds
                                   // Store the vertex count for this inner loop
-                inner_loop_descs.push(inner_uvs.len() as u32);
+                loop_sizes.push(GpuVec2::loop_size(inner_uvs.len() as u32));
                 for uv in inner_uvs {
                     trim_verts.push(GpuVec2 {
                         x: uv.x as f32,
@@ -817,6 +953,10 @@ impl GpuScene {
                     inner_count += 1;
                 }
             }
+
+            // The hole sizes go right after the hole vertices they count.
+            let inner_desc_start = trim_verts.len() as u32;
+            trim_verts.extend(loop_sizes);
 
             let orientation = match face.orientation {
                 vcad_kernel_topo::Orientation::Forward => 0,
@@ -858,11 +998,6 @@ impl GpuScene {
             return Err(GpuSceneError::TooManyBvhNodes(bvh_nodes.len()));
         }
 
-        // Ensure inner_loop_descs is not empty (GPU requires non-zero buffer)
-        if inner_loop_descs.is_empty() {
-            inner_loop_descs.push(0);
-        }
-
         // Create default material (neutral gray)
         let materials = vec![GpuMaterial::default()];
 
@@ -874,7 +1009,7 @@ impl GpuScene {
             materials,
             bvh_nodes,
             trim_verts,
-            inner_loop_descs,
+            triangles: Vec::new(),
             face_index_map,
             environment: None,
             lights,
@@ -948,75 +1083,39 @@ impl GpuScene {
             return Err(GpuSceneError::TooManyTriangles(tris.len()));
         }
 
-        // One surface and one face per triangle, in BVH leaf order, so a
-        // leaf's (first, count) range indexes `faces` directly — exactly as
-        // in the BRep path. The face carries no trim loops: a triangle's
-        // Möller-Trumbore test already answers the containment question that
-        // trimming answers for an analytic surface, and `point_in_face`
-        // short-circuits on the triangle type code rather than running a
-        // winding test over an empty polygon.
-        let mut surfaces = Vec::with_capacity(tris.len());
-        let mut faces = Vec::with_capacity(tris.len());
-        for (i, tri) in tris.iter().enumerate() {
-            let placed;
-            let tri = match transform {
-                None => tri,
-                Some(t) => {
-                    placed = place_triangle(tri, t);
-                    &placed
-                }
-            };
-            surfaces.push(GpuSurface::triangle(tri));
-
-            let mut lo = tri.positions[0];
-            let mut hi = tri.positions[0];
-            for p in &tri.positions[1..] {
-                for a in 0..3 {
-                    lo[a] = lo[a].min(p[a]);
-                    hi[a] = hi[a].max(p[a]);
-                }
-            }
-
-            faces.push(GpuFace {
-                surface_idx: i as u32,
-                // Triangle normals come from the mesh's own winding and
-                // vertex normals; there is no topological orientation to
-                // apply on top, and flipping here would invert the shading
-                // relative to the CPU tracer.
-                orientation: 0,
-                trim_start: 0,
-                trim_count: 0,
-                aabb_min: [lo[0], lo[1], lo[2], 0.0],
-                aabb_max: [hi[0], hi[1], hi[2], 0.0],
-                inner_start: 0,
-                inner_count: 0,
-                inner_loop_count: 0,
-                inner_desc_start: 0,
-                material_idx: 0,
-                trim_flags: 0,
-                _pad2: [0; 2],
-            });
-        }
+        // One record per triangle, in BVH leaf order, so a leaf's
+        // (first, count) range indexes `triangles` directly. No surface, no
+        // face, no trim loops: Möller-Trumbore already answers the
+        // containment question trimming answers for an analytic surface.
+        let triangles: Vec<GpuTriangle> = tris
+            .iter()
+            .map(|tri| match transform {
+                None => GpuTriangle::new(tri),
+                Some(t) => GpuTriangle::new(&place_triangle(tri, t)),
+            })
+            .collect();
 
         check_tree_depth(&flat_nodes)?;
         let mut bvh_nodes = gpu_bvh_nodes(&flat_nodes);
-        if let Some(t) = transform {
-            for n in bvh_nodes.iter_mut() {
+        for n in bvh_nodes.iter_mut() {
+            if n.is_leaf == 1 {
+                n.is_leaf = NODE_LEAF_TRIANGLES;
+            }
+            if let Some(t) = transform {
                 place_aabb(n, t);
             }
         }
         let lights = studio_lights_for_bvh(&bvh_nodes);
 
         Ok(Self {
-            surfaces,
-            faces,
+            // Empty slabs are padded to one zeroed element at upload (see
+            // `geometry.rs`); a mesh scene has no surfaces, faces or trims.
+            surfaces: Vec::new(),
+            faces: Vec::new(),
             materials: vec![GpuMaterial::default()],
             bvh_nodes,
-            // WebGPU refuses a zero-sized storage buffer, and a mesh scene
-            // has nothing to put in either of these. One dummy element each,
-            // referenced by nothing (every face has trim_count 0).
-            trim_verts: vec![GpuVec2 { x: 0.0, y: 0.0 }],
-            inner_loop_descs: vec![0],
+            trim_verts: Vec::new(),
+            triangles,
             // Face IDs are a BRep concept; a triangle has none, so nothing
             // here can be keyed by one.
             face_index_map: std::collections::HashMap::new(),
@@ -1039,7 +1138,7 @@ impl GpuScene {
         let material_offset = self.materials.len() as u32;
         let bvh_offset = self.bvh_nodes.len() as u32;
         let trim_offset = self.trim_verts.len() as u32;
-        let inner_desc_offset = self.inner_loop_descs.len() as u32;
+        let tri_offset = self.triangles.len() as u32;
 
         // Adjust other's faces — every cross-buffer index needs a shift.
         let adjusted_faces: Vec<GpuFace> = other
@@ -1051,7 +1150,7 @@ impl GpuScene {
                 nf.material_idx += material_offset;
                 nf.trim_start += trim_offset;
                 nf.inner_start += trim_offset;
-                nf.inner_desc_start += inner_desc_offset;
+                nf.inner_desc_start += trim_offset;
                 nf
             })
             .collect();
@@ -1070,6 +1169,8 @@ impl GpuScene {
                 if nn.is_leaf == 1 {
                     nn.left_or_first += face_offset;
                     // right_or_count is a count, not an index — leave alone.
+                } else if nn.is_leaf == NODE_LEAF_TRIANGLES {
+                    nn.left_or_first += tri_offset;
                 } else {
                     nn.left_or_first += bvh_offset + 1;
                     nn.right_or_count += bvh_offset + 1;
@@ -1129,7 +1230,11 @@ impl GpuScene {
         self.materials.extend(other.materials);
         self.bvh_nodes = merged_bvh;
         self.trim_verts.extend(other.trim_verts);
-        self.inner_loop_descs.extend(other.inner_loop_descs);
+        self.triangles
+            .extend(other.triangles.into_iter().map(|mut t| {
+                t.material_idx += material_offset;
+                t
+            }));
 
         self
     }
@@ -1177,9 +1282,22 @@ impl GpuScene {
             return 0;
         }
         let mut best = 0usize;
-        // (node index, depth). Depth is 1 at the root.
+        // (node index, depth). Depth is 1 at the root. An instanced scene
+        // (`gpu/instanced.rs`) has no single root: the shader walks each
+        // instance's own tree on a fresh stack, so the depth that matters is
+        // the deepest of those.
         let mut stack = vec![(0u32, 1usize)];
         let mut visited = vec![false; self.bvh_nodes.len()];
+        let instances = self.instance_count();
+        if instances > 0 {
+            stack.clear();
+            for i in 0..instances {
+                visited[1 + 2 * i] = true;
+                visited[2 + 2 * i] = true;
+                stack.push((self.bvh_nodes[1 + 2 * i].left_or_first, 1));
+            }
+            visited[0] = true;
+        }
         while let Some((idx, depth)) = stack.pop() {
             let Some(node) = self.bvh_nodes.get(idx as usize) else {
                 continue;
@@ -1206,18 +1324,14 @@ impl GpuScene {
     /// block, and checking N times while folding N parts would report the
     /// wrong totals. This is the gate to call once, on the finished scene.
     pub fn validate(&self, max_binding_bytes: Option<u64>) -> Result<(), GpuSceneError> {
-        let mesh = self.is_mesh_scene();
-        if mesh {
-            if self.surfaces.len() > MAX_MESH_TRIANGLES {
-                return Err(GpuSceneError::TooManyTriangles(self.surfaces.len()));
-            }
-        } else {
-            if self.surfaces.len() > MAX_SURFACES {
-                return Err(GpuSceneError::TooManySurfaces(self.surfaces.len()));
-            }
-            if self.faces.len() > MAX_FACES {
-                return Err(GpuSceneError::TooManyFaces(self.faces.len()));
-            }
+        if self.triangles.len() > MAX_MESH_TRIANGLES {
+            return Err(GpuSceneError::TooManyTriangles(self.triangles.len()));
+        }
+        if self.surfaces.len() > MAX_SURFACES {
+            return Err(GpuSceneError::TooManySurfaces(self.surfaces.len()));
+        }
+        if self.faces.len() > MAX_FACES {
+            return Err(GpuSceneError::TooManyFaces(self.faces.len()));
         }
         if self.bvh_nodes.len() > MAX_BVH_NODES {
             return Err(GpuSceneError::TooManyBvhNodes(self.bvh_nodes.len()));
@@ -1233,21 +1347,13 @@ impl GpuScene {
             let bytes = (self.surfaces.len() * std::mem::size_of::<GpuSurface>())
                 .max(self.faces.len() * std::mem::size_of::<GpuFace>())
                 .max(self.bvh_nodes.len() * std::mem::size_of::<GpuBvhNode>())
+                .max(self.triangles.len() * std::mem::size_of::<GpuTriangle>())
                 as u64;
             if bytes > cap {
                 return Err(GpuSceneError::ExceedsDeviceBinding { bytes, cap });
             }
         }
         Ok(())
-    }
-
-    /// Whether this scene's geometry is triangles rather than trimmed
-    /// analytic surfaces. Mesh scenes count in the hundreds of thousands and
-    /// are held to [`MAX_MESH_TRIANGLES`], not to the BRep-scale caps.
-    fn is_mesh_scene(&self) -> bool {
-        self.surfaces
-            .iter()
-            .all(|s| s.surface_type == SURFACE_TYPE_TRIANGLE)
     }
 
     /// Set the material for all faces in the scene.
@@ -1409,6 +1515,9 @@ impl GpuScene {
         for s in &mut out.surfaces {
             *s = s.placed(to_world);
         }
+        for t in &mut out.triangles {
+            *t = t.placed(to_world);
+        }
         for f in &mut out.faces {
             let (min, max) = placed_aabb(f.aabb_min, f.aabb_max, to_world);
             f.aabb_min = min;
@@ -1557,46 +1666,97 @@ mod tests {
         let scene = GpuScene::from_mesh(&mesh).expect("mesh scene builds");
 
         let tris = mesh.indices.len() / 3;
-        assert_eq!(scene.faces.len(), tris);
-        assert_eq!(scene.surfaces.len(), tris);
-        assert!(scene
-            .surfaces
-            .iter()
-            .all(|s| s.surface_type == SURFACE_TYPE_TRIANGLE));
+        assert_eq!(scene.triangles.len(), tris);
+        // A mesh rides the triangle buffer alone: no surface, no face, no
+        // trim data. (Empty slabs are padded at upload, in `geometry.rs`.)
+        assert!(scene.surfaces.is_empty() && scene.faces.is_empty());
+        assert!(scene.trim_verts.is_empty());
+        assert_eq!(std::mem::size_of::<GpuTriangle>(), 64);
 
-        // One surface per face, in step. A face pointing at the wrong
-        // surface would render the wrong triangle in the right BVH slot,
-        // which is exactly the kind of bug the image tests see only as noise.
-        assert!(scene
-            .faces
-            .iter()
-            .enumerate()
-            .all(|(i, f)| f.surface_idx == i as u32));
-
-        // Triangles carry no trim loops; the shader short-circuits on the
-        // type code instead. If a nonzero count ever appeared here, every
-        // mesh hit would be rejected by the winding test.
-        assert!(scene.faces.iter().all(|f| f.trim_count == 0));
-        assert!(scene.faces.iter().all(|f| f.inner_loop_count == 0));
-
-        // Every BVH leaf must address the face array it was built alongside.
+        // Every leaf is a triangle leaf and addresses the triangle array it
+        // was built alongside.
         for n in &scene.bvh_nodes {
-            if n.is_leaf == 1 {
+            assert_ne!(n.is_leaf, 1, "a mesh scene has no face leaves");
+            if n.is_leaf == NODE_LEAF_TRIANGLES {
                 assert!(
-                    (n.left_or_first + n.right_or_count) as usize <= scene.faces.len(),
-                    "leaf range runs past the end of the face array"
+                    (n.left_or_first + n.right_or_count) as usize <= scene.triangles.len(),
+                    "leaf range runs past the end of the triangle array"
                 );
             }
         }
 
-        // WebGPU rejects zero-sized storage buffers, so even the unused
-        // trim arrays must carry a dummy element.
-        assert!(!scene.trim_verts.is_empty());
-        assert!(!scene.inner_loop_descs.is_empty());
-
         // The rig has to be sized to the mesh, or a mesh-only scene renders
         // unlit.
         assert!(!scene.lights.is_empty());
+    }
+
+    #[test]
+    fn oct_normals_round_trip() {
+        let mut worst = 0.0f32;
+        for i in 0..2000 {
+            // A spiral over the sphere, plus the axes and octant corners.
+            let z = 1.0 - 2.0 * (i as f32 + 0.5) / 2000.0;
+            let r = (1.0 - z * z).sqrt();
+            let a = i as f32 * 2.399_963;
+            let n = [r * a.cos(), r * a.sin(), z];
+            let d = oct_decode(oct_encode(n));
+            // Chord length, in f64: `acos` of an f32 dot near 1 is itself
+            // only good to 3e-4 rad, which would swamp what is measured.
+            let chord = (0..3)
+                .map(|k| (n[k] as f64 - d[k] as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            worst = worst.max(chord as f32);
+        }
+        for n in [
+            [1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ] {
+            let d = oct_decode(oct_encode(n));
+            assert!((0..3).all(|k| (n[k] - d[k]).abs() < 1e-4), "{n:?} -> {d:?}");
+        }
+        assert!(worst < 1e-4, "worst angular error {worst} rad");
+    }
+
+    #[test]
+    fn compact_triangle_keeps_positions_and_flags_normals() {
+        let tri = crate::bvh::FlatTriangle {
+            positions: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]],
+            normals: Some([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]),
+        };
+        let t = GpuTriangle::new(&tri);
+        assert_eq!(
+            (t.v0, t.v1, t.v2),
+            ([1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0])
+        );
+        assert_eq!(t.flags & TRIANGLE_HAS_NORMALS, TRIANGLE_HAS_NORMALS);
+        assert!((oct_decode(t.n1)[1] - 1.0).abs() < 1e-4);
+
+        let bare = GpuTriangle::new(&crate::bvh::FlatTriangle {
+            normals: None,
+            ..tri
+        });
+        assert_eq!(bare.flags, 0);
+    }
+
+    #[test]
+    fn placing_a_mesh_scene_moves_its_triangles() {
+        // `placed` used to move a mesh scene's AABBs and leave its vertices
+        // where they were.
+        let scene = GpuScene::from_mesh(&cube_mesh()).expect("mesh scene builds");
+        let moved = scene.placed(&vcad_kernel_math::Transform::translation(100.0, 0.0, 0.0));
+        for (a, b) in scene.triangles.iter().zip(&moved.triangles) {
+            assert!((b.v0[0] - a.v0[0] - 100.0).abs() < 1e-4);
+            assert_eq!(a.n0, b.n0, "a translation does not turn a normal");
+        }
+        assert!(moved.bvh_nodes[0].aabb_min[0] >= 99.0);
+    }
+
+    #[test]
+    fn inner_loop_sizes_ride_the_trim_buffer() {
+        assert_eq!(GpuVec2::loop_size(7).x.to_bits(), 7);
     }
 
     #[test]

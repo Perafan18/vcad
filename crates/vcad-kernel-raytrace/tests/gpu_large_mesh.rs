@@ -51,14 +51,19 @@ fn big_scene() -> GpuScene {
 #[test]
 fn mesh_over_old_cap_packs_and_validates_against_the_device_binding() {
     let scene = big_scene();
-    assert!(scene.surfaces.len() > 1_000_000);
+    assert!(scene.triangles.len() > 1_000_000);
     // A desktop discrete GPU's binding (2 GiB) holds it ...
     scene
         .validate(Some(2_147_483_644))
         .expect("1.2M triangles fit a 2 GiB binding");
-    // ... a WebGPU-default 128 MiB binding does not, and says so.
+    // ... and so does a WebGPU-default 128 MiB one, since a triangle is a
+    // 64-byte record rather than a 144-byte surface plus an 80-byte face
+    // (it did not, before). A binding too small for it still says so.
+    scene
+        .validate(Some(128 << 20))
+        .expect("1.2M triangles fit the WebGPU default binding");
     assert!(matches!(
-        scene.validate(Some(128 << 20)),
+        scene.validate(Some(32 << 20)),
         Err(GpuSceneError::ExceedsDeviceBinding { .. })
     ));
 }
