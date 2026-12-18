@@ -152,7 +152,8 @@ enum Commands {
         #[arg(long = "priority", value_name = "NET")]
         priority: Vec<String>,
         /// Route only these nets (repeatable); the rest stay unrouted - e.g. to
-        /// route a DDR bus alone and pin it before the full route
+        /// route a DDR bus alone and pin it before the full route. Also limits
+        /// `--escape` to these nets, so other nets' stubs don't fill the channels
         #[arg(long = "only", value_name = "NET")]
         only: Vec<String>,
         /// Multi-layer BGA escape before routing, over these signal layers in
@@ -1562,6 +1563,7 @@ fn plan_bga_escapes(
     layers: &[vcad_ir::ecad::PcbLayer],
     via: Option<(f64, f64)>,
     width: f64,
+    only: &[String],
 ) -> (usize, usize) {
     use vcad_ecad_pcb::router::escape;
     use vcad_ir::ecad::{CopperSource, Trace, Via};
@@ -1600,6 +1602,7 @@ fn plan_bga_escapes(
                 let Some(n) = &p.net else { continue };
                 let at = vcad_ecad_pcb::geometry::pad_world_position(f, p);
                 if n.is_empty()
+                    || (!only.is_empty() && !only.contains(n))
                     || n.starts_with("~nc~")
                     || planes.contains(n)
                     || pads_of[n] < 2
@@ -2074,7 +2077,7 @@ fn route_file(
             .map(|l| serde_json::from_str(&format!("\"{}\"", l.trim().replace('.', ""))))
             .collect::<std::result::Result<_, _>>()
             .map_err(|e| anyhow::anyhow!("--escape: bad layer list: {e}"))?;
-        let (t, v) = plan_bga_escapes(&mut route_pcb, &layers, microvia, w);
+        let (t, v) = plan_bga_escapes(&mut route_pcb, &layers, microvia, w, &only);
         progress(format!("escape: laid {t} escape traces, {v} microvias"));
         // the board copy written out carries them too
         pcb.traces.extend(
