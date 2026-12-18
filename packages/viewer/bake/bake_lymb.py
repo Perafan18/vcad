@@ -1,13 +1,14 @@
 """Bake the Lymb arms into scenes @vcad/viewer loads (see ../README.md, "Baking").
 
     uv run -q --with numpy --with scipy --with trimesh --with manifold3d --with fast-simplification --with rtree \\
-        python packages/viewer/bake/bake_lymb.py OUT [--only pro mini] [--work DIR]
+        python packages/viewer/bake/bake_lymb.py OUT [--only pro mini] [--work DIR] [--ar-only]
 
 OUT gets pro/ and mini/, each a scene.json with its slabs beside it and one pair of chunks per tool:
 
     OUT/pro/scene.json  nodes.bin.gz  triangles.bin.gz
     OUT/pro/tools/knub.nodes.bin.gz  knub.triangles.bin.gz  gryp.nodes.bin.gz  gryp.triangles.bin.gz
     OUT/mini/tools/knub.*  gryp-mini.*
+    OUT/<arm>/ar/<colourway>.glb      phone AR (see AR); --ar-only bakes just these (no gryp, no packer)
 
 What it does, per arm:
   1. Asks the arm's own generator (rose: arm/rose_fork.py + skin_v10.py, read-only, run from a copy) for the arm at
@@ -42,11 +43,22 @@ GRYP = os.environ.get('LYMB_GRYP_DIR', os.path.expanduser('~/Developer/rose/.cla
 VCAD = os.environ.get('VCAD', os.path.join(REPO, 'target', 'release', 'vcad'))
 PACKER = os.environ.get('BAKE_INSTANCED', os.path.join(REPO, 'target', 'release', 'examples', 'bake_instanced'))
 
-# name: (ROSE_ARM, colourways, gen_chuk --arm, {tool id: knub ball diameter, or (gryp4 size, mm between the fingertips)})
+# name: (ROSE_ARM, or {env var: value} for the arm's generator (ROSE_ARM among them), colourways, gen_chuk --arm,
+#        {tool id: knub ball diameter, or (gryp4 size, mm between the fingertips)})
 ARMS = {
     'pro': ('v10', ('black', 'white'), 'rs00', {'knub': 72, 'gryp': ('gryp', 80.0)}),
-    'mini': ('lymb-mini', ('black',), 'el05', {'knub': 64, 'gryp-mini': ('mini', 50.0)}),
+    'mini': ('lymb-mini', ('black', 'white'), 'el05', {'knub': 64, 'gryp-mini': ('mini', 50.0)}),
+    # lymb max (rose 954d659): the Pro's v10 kinematics with the twin J2, kit frame (its 51 mm tube follows), the
+    # wrist an RS02 proxy; the Pro's chuk and gryp, a 84 mm knub.
+    'max': (dict(ROSE_ARM='v10', ROSE_ARM_TWIN_SH='1', LYMB_SKIN='plastic'), ('black',), 'rs00',
+            {'knub': 84, 'gryp': ('gryp', 80.0)}),
 }
+# Phone AR ("see it on your desk": <model-viewer>, iOS Quick Look, Android Scene Viewer): one GLB per arm and sold
+# colourway, OUT/<arm>/ar/<colourway>.glb. Metres, Y up, the pedestal's foot on the ground at the origin, the arm in
+# the scene's home pose (POSE, the viewer's rest) with AR_TOOL on the chuk. Colourways here need not be the scene's:
+# any the skin generator knows (LYMB_CW) bakes. A new arm: its ARMS entry, then its sold colourways here.
+AR = {'pro': ('black', 'white'), 'mini': ('black', 'white'), 'max': ('black',)}
+AR_TOOL = 'knub'
 # The pose the arm is shown in: render_v10.DESK_POSES['ready'] (read from the arm's code at bake time).
 POSE = 'ready'
 # Desk slab, mm, top at z = 0 (the pedestal's foot stands on it): render_v10.scene_desk2's.
@@ -175,8 +187,17 @@ def child(spec):
     pose = dict(R.DESK_POSES[spec['pose']])
     # The J7 output face centre in the tool link's rest frame (m): where the chuk's z = 0 sits.
     mount = [F.stations()['xt'] + at[0], at[1], F.Z_SH + at[2]]
-    json.dump(dict(links=links, parts=parts, materials=mats, ranges=ranges, pose=pose, mount=mount, at=list(at)),
-              sys.stdout)
+    # The motor at each joint (rose_fork's J<n>M, the same dict as RS04 etc.), named for the page's labels. EDU05 is
+    # RobStride's EduLite 05, sold as EL05.
+    motors = {id(v): k.replace('EDU', 'EL') for k, v in vars(F).items() if re.fullmatch(r'(RS|EDU)\d\d', k) and isinstance(v, dict)}
+    actuators = []
+    for l in links:
+        n = re.match(r'J(\d+)', l['joint'] or '')
+        model = motors.get(id(getattr(F, 'J%sM' % n.group(1), None))) if n else None
+        if model:
+            actuators.append(dict(name='J%s %s' % (n.group(1), model), joint=l['joint'], model=model))
+    json.dump(dict(links=links, parts=parts, materials=mats, ranges=ranges, pose=pose, mount=mount, at=list(at),
+                   actuators=actuators), sys.stdout)
 
 
 def run_child(src, env, spec):
@@ -393,6 +414,41 @@ def thin(V, F, label=''):
     return V, F
 
 
+def split_motors(soup_, links, link_name, actuators):
+    """Split a link's motor-can soup ('actuator' material) into one soup per actuator: each connected piece goes to
+    the nearest joint origin among the link's own joint and its children's (the joints whose motors it can hold).
+    -> [(actuator name, soup)]; pieces with no named actuator near them stay with the link (key None)."""
+    import numpy as np
+    by_joint = {a['joint']: a['name'] for a in actuators}
+    cands = [(l['joint'], np.array(l['origin'])) for l in links
+             if l.get('joint') in by_joint and (l['name'] == link_name or l['parent'] == link_name)]
+    if not cands or not len(soup_):
+        return [(None, soup_)]
+    P = soup_[:, :9].reshape(-1, 3, 3)
+    # Connected pieces: triangles sharing a corner (welded at 1 um).
+    _, weld = np.unique(np.round(P.reshape(-1, 3) * 1e3).astype(np.int64), axis=0, return_inverse=True)
+    weld = weld.reshape(-1, 3)
+    parent = list(range(int(weld.max()) + 1))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for a, b, c in weld:
+        ra, rb, rc = find(a), find(b), find(c)
+        parent[rb] = ra
+        parent[find(rc)] = ra
+    piece = np.array([find(a) for a in weld[:, 0]])
+    out = {}
+    for pc in np.unique(piece):
+        sel = piece == pc
+        c = P[sel].reshape(-1, 3).mean(0)
+        j = min(cands, key=lambda jc: np.linalg.norm(c - jc[1]))[0]
+        out.setdefault(by_joint[j], []).append(soup_[sel])
+    return [(k, np.concatenate(v)) for k, v in out.items()]
+
+
 def soup(V, F, crease_deg=CREASE_DEG):
     """Triangle soup with a shading normal per corner: (n, 18) float32, nine position floats then nine normal.
     Vertices are welded by position first; a corner's normal is the angle-weighted mean of the faces round its
@@ -453,9 +509,139 @@ def write_slab(path, raw, stride):
     return dict(url=None, bytes=len(raw), stride=stride, filter='shuffle', wire=len(data))
 
 
-def bake(name, out_root, work_root):
+def fk(links, q):
+    """The viewer's Kinematics.fk: each joint turns its link about its rest-pose axis through its rest-pose origin
+    (mm), parent first. q: {link index: radians}. -> [(R 3x3, t 3)] per link, world frame."""
     import numpy as np
-    rose_arm, colourways, chuk_arm, tools = ARMS[name]
+    out = []
+    for i, l in enumerate(links):
+        R, t = np.eye(3), np.zeros(3)
+        a = np.array(l['axis'] or (0.0, 0.0, 0.0), float)
+        if np.linalg.norm(a) and q.get(i):
+            x, y, z = a / np.linalg.norm(a)
+            s, c = math.sin(q[i]), math.cos(q[i])
+            k = 1 - c
+            R = np.array([[c + x * x * k, x * y * k - z * s, x * z * k + y * s],
+                          [y * x * k + z * s, c + y * y * k, y * z * k - x * s],
+                          [z * x * k - y * s, z * y * k + x * s, c + z * z * k]])
+            o = np.array(l['origin'], float)
+            t = o - R @ o
+        if l['parent'] is not None:
+            Rp, tp = out[l['parent']]
+            R, t = Rp @ R, Rp @ t + tp
+        out.append((R, t))
+    return out
+
+
+# Z-up mm -> glTF's Y-up metres: (x, y, z) -> (x, z, -y), a rotation (no mirror, so winding holds).
+GLTF_R = ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, -1.0, 0.0))
+
+
+def write_glb(path, prims, materials, name):
+    """prims: [(soup (n, 18) float32 in glTF metres, material index)]; materials: [(name, row)] with the scene's
+    row layout [r g b metallic roughness clearcoat clearcoat_roughness finish] (linear). Plain glTF 2.0: indexed
+    float positions and normals (16-bit indices), metallic-roughness PBR, clearcoat as an optional extension. No compression."""
+    import numpy as np
+    bin_, views, accs, gprims = bytearray(), [], [], []
+
+    def view(arr, target):
+        while len(bin_) % 4:
+            bin_.append(0)
+        views.append(dict(buffer=0, byteOffset=len(bin_), byteLength=arr.nbytes, target=target))
+        bin_.extend(arr.tobytes())
+        return len(views) - 1
+    def indexed(s):
+        """Weld a soup's corners into (V (k, 6), uint16 indices), split into as many pieces as keep k < 65536:
+        16-bit indices take a third off the file against 32-bit, still plain glTF."""
+        corners = s.reshape(-1, 2, 3, 3).transpose(0, 2, 1, 3).reshape(-1, 6)    # per corner: position, normal
+        V, idx = np.unique(corners, axis=0, return_inverse=True)
+        if len(V) < 65536:
+            return [(V, idx.reshape(-1).astype('<u2'))]
+        h = len(s) // 2
+        return indexed(s[:h]) + indexed(s[h:])
+    for V, I, mi in [(V, I, mi) for s, mi in prims for V, I in indexed(s)]:
+        P, N = np.ascontiguousarray(V[:, :3], '<f4'), V[:, 3:]
+        N = np.ascontiguousarray(N / np.maximum(np.linalg.norm(N, axis=1), 1e-12)[:, None], '<f4')
+        a = len(accs)
+        accs.append(dict(bufferView=view(P, 34962), componentType=5126, count=len(P), type='VEC3',
+                         min=P.min(0).tolist(), max=P.max(0).tolist()))
+        accs.append(dict(bufferView=view(N, 34962), componentType=5126, count=len(N), type='VEC3'))
+        accs.append(dict(bufferView=view(I, 34963), componentType=5123,
+                         count=len(I), type='SCALAR'))
+        gprims.append(dict(attributes=dict(POSITION=a, NORMAL=a + 1), indices=a + 2, material=mi, mode=4))
+    mats, used = [], set()
+    for mname, r in materials:
+        m = dict(name=mname, pbrMetallicRoughness=dict(baseColorFactor=[r[0], r[1], r[2], 1.0],
+                                                      metallicFactor=r[3], roughnessFactor=r[4]))
+        if len(r) > 5 and r[5] > 0:
+            m['extensions'] = dict(KHR_materials_clearcoat=dict(clearcoatFactor=r[5], clearcoatRoughnessFactor=r[6]))
+            used.add('KHR_materials_clearcoat')
+        mats.append(m)
+    doc = dict(asset=dict(version='2.0', generator='vcad bake_lymb.py'), scene=0, scenes=[dict(nodes=[0])],
+               nodes=[dict(name=name, mesh=0)], meshes=[dict(name=name, primitives=gprims)], materials=mats,
+               accessors=accs, bufferViews=views, buffers=[dict(byteLength=len(bin_))])
+    if used:
+        doc['extensionsUsed'] = sorted(used)          # never required: a viewer without it draws the base layer
+    js = json.dumps(doc, separators=(',', ':')).encode()
+    js += b' ' * (-len(js) % 4)
+    while len(bin_) % 4:
+        bin_.append(0)
+    with open(path, 'wb') as f:
+        f.write(struct.pack('<III', 0x46546C67, 2, 12 + 8 + len(js) + 8 + len(bin_)))
+        f.write(struct.pack('<II', len(js), 0x4E4F534A) + js)
+        f.write(struct.pack('<II', len(bin_), 0x004E4942) + bytes(bin_))
+
+
+def bake_ar(name, out, info, instances, mat_names, table_for):
+    """OUT/<arm>/ar/<colourway>.glb: the links and AR_TOOL posed in the home pose, the desk and bare flange left out."""
+    import numpy as np
+    links = info['links']
+    idx = {l['name']: i for i, l in enumerate(links)}
+    q = {}
+    for i, l in enumerate(links):
+        if l['joint']:
+            lo, hi = info['ranges'].get(l['joint'], (-1e9, 1e9))
+            q[i] = math.radians(min(max(float(info['pose'].get(l['joint'], 0.0)), lo), hi))
+    T = fk([dict(axis=l['axis'], origin=l['origin'], parent=idx[l['parent']] if l['parent'] else None) for l in links], q)
+    G = np.array(GLTF_R)
+    groups = {}
+    for inst in instances:
+        if inst['link'] is None or inst.get('tool', AR_TOOL) != AR_TOOL:     # the desk; the bare flange, other tools
+            continue
+        R, t = T[idx[inst['link']]]
+        for s, mi in inst['meshes']:
+            P = s[:, :9].reshape(-1, 3).astype(np.float64) @ R.T + t
+            N = s[:, 9:].reshape(-1, 3).astype(np.float64) @ R.T
+            tri = P.reshape(-1, 3, 3)
+            vol = np.einsum('ij,ij->i', tri[:, 0], np.cross(tri[:, 1], tri[:, 2])).sum() / 6e9   # litres
+            if vol < 0:
+                log('[%s] ar: %s material %s encloses %.4f L (inside out?)' % (name, inst['name'], mat_names[mi], vol))
+            P, N = P @ G.T * 1e-3, N @ G.T
+            groups.setdefault(mi, []).append(np.concatenate([P.reshape(-1, 9), N.reshape(-1, 9)], axis=1))
+    prims = [(np.concatenate(v).astype(np.float32), mi) for mi, v in sorted(groups.items())]
+    used = [mi for _, mi in prims]
+    prims = [(s, used.index(mi)) for s, mi in prims]
+    allP = np.concatenate([s[:, :9].reshape(-1, 3) for s, _ in prims])
+    lo, hi = allP.min(0), allP.max(0)
+    log('[%s] ar: %d triangles, %.0f x %.0f x %.0f mm (x, depth, height), lowest point %+.2f mm'
+        % (name, sum(len(s) for s, _ in prims), (hi[0] - lo[0]) * 1e3, (hi[2] - lo[2]) * 1e3, (hi[1] - lo[1]) * 1e3, lo[1] * 1e3))
+    d = os.path.join(out, 'ar')
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    for cw in AR[name]:
+        t = table_for(cw)
+        p = os.path.join(d, '%s.glb' % cw)
+        write_glb(p, prims, [(mat_names[mi], t[mat_names[mi]]) for mi in used], 'lymb-%s-%s' % (name, cw))
+        log('[%s] ar: %s %.2f MB' % (name, p, os.path.getsize(p) / 1e6))
+
+
+def bake(name, out_root, work_root, ar_only=False):
+    import numpy as np
+    arm_env, colourways, chuk_arm, tools = ARMS[name]
+    arm_env = dict(ROSE_ARM=arm_env) if isinstance(arm_env, str) else dict(arm_env)
+    rose_arm = arm_env['ROSE_ARM']
+    if ar_only:      # only the tool AR shows: no gryp generator, no packer
+        tools = {k: v for k, v in tools.items() if k == AR_TOOL}
     work = os.path.join(work_root, name)
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
@@ -468,7 +654,7 @@ def bake(name, out_root, work_root):
             for f in os.listdir(d):
                 if os.path.isfile(os.path.join(d, f)) and not f.endswith(('.png', '.jpg', '.webp', '.mp4', '.glb', '.stl')):
                     shutil.copy(os.path.join(d, f), dst)
-    env = {'ROSE_ARM': rose_arm, 'ROSE_ARM_TOOL': 'nub', 'ROSE_ARM_BARE': '0'}
+    env = dict({'ROSE_ARM_TOOL': 'nub', 'ROSE_ARM_BARE': '0'}, **arm_env)
     spec = dict(src=src, out=work, pose=POSE, soft=rose_arm == 'v10')
     info = run_child(src, dict(env, LYMB_CW=colourways[0]), spec)
     log('[%s] links: %s' % (name, ' '.join(l['name'] for l in info['links'])))
@@ -476,7 +662,9 @@ def bake(name, out_root, work_root):
 
     # Materials: one table per colourway, same names in the same order.
     tables = {colourways[0]: info['materials']}
-    for cw in colourways[1:]:
+    for cw in [c for c in colourways + AR.get(name, ()) if c != colourways[0]]:
+        if cw in tables:
+            continue
         tables[cw] = run_child(src, dict(env, LYMB_CW=cw), dict(spec, out=os.path.join(work, 'cw-' + cw)))['materials']
     mat_names = []
 
@@ -486,7 +674,8 @@ def bake(name, out_root, work_root):
         return mat_names.index(m)
 
     # ---- geometry: one instance per link, then the desk, the bare flange, and each tool
-    instances = []      # dict(name, link, tool?, meshes=[(soup, material index)])
+    instances = []      # dict(name, link, tool?, actuator?, meshes=[(soup, material index)])
+    motors = []         # the motor cans, packed after the links
     for part in info['parts']:
         loon_path = os.path.join(work, part['loon'])
         text = open(loon_path).read()
@@ -500,12 +689,28 @@ def bake(name, out_root, work_root):
         for root, mat in roots:
             mat = next((new for pre, (old, new) in RENAME.items() if root.startswith(pre) and mat == old), mat)
             groups.setdefault(mat, []).append(soup(*thin(*meshes[root], label=root)))
+        # Motor cans ride as instances of their own, so the exploded view can slide each out of its link.
+        cans = {}
+        if 'actuator' in groups and 'tool' not in part:
+            keep = []
+            for act, sp in split_motors(np.concatenate(groups.pop('actuator')), info['links'], part['link'],
+                                        info.get('actuators', [])):
+                if act is None:
+                    keep.append(sp)
+                else:
+                    cans[act] = sp
+            if keep:
+                groups['actuator'] = keep
         inst = dict(name=part['name'], link=part['link'], meshes=[(np.concatenate(v), mat_index(m)) for m, v in groups.items()])
         if 'tool' in part:
             inst['tool'] = part['tool']
         instances.append(inst)
+        for act, sp in cans.items():
+            motors.append(dict(name='%s-%s' % (part['name'], act.split()[0]), link=part['link'], actuator=act,
+                               meshes=[(sp, mat_index('actuator'))]))
         log('[%s] %-7s %7d triangles  %s' % (name, part['name'], sum(len(s) for s, _ in inst['meshes']), ' '.join(sorted(groups))))
     bare = instances.pop()
+    instances.extend(motors)
     desk_mat = mat_index(DESK_MATERIAL[0])
     instances.append(dict(name='desk', link=None, meshes=[(box_soup(*DESK), desk_mat)]))
     instances.append(bare)
@@ -538,6 +743,27 @@ def bake(name, out_root, work_root):
                               meshes=[(np.concatenate(v), mat_index(m)) for m, v in groups.items()]))
         log('[%s] tool %-5s %7d triangles  %s' % (name, tool, sum(len(s) for s, _ in instances[-1]['meshes']), ' '.join(sorted(groups))))
 
+    def table(cw):
+        t = dict(tables[cw])
+        t.update(tool_mats)
+        t[DESK_MATERIAL[0]] = DESK_MATERIAL[1]
+        for old, new in RENAME.values():
+            if old in t:
+                t[new] = t[old]
+        for m, rules in OVERRIDES.items():
+            for value, ways in rules:
+                if m in t and (ways is None or cw in ways):
+                    t[m] = value
+        if 'capring' in t and 'accent' in t:   # every drum cap ringed in the accent orange (Cam's pick, round 3: B)
+            t['capring'] = t['accent']
+        return t
+
+    out = os.path.join(out_root, name)
+    if ar_only:
+        os.makedirs(out, exist_ok=True)
+        bake_ar(name, out, info, instances, mat_names, table)
+        return None
+
     # ---- pack
     pack = os.path.join(work, 'pack')
     os.makedirs(pack)
@@ -565,7 +791,6 @@ def bake(name, out_root, work_root):
     tris = open(os.path.join(pack, 'triangles.bin'), 'rb').read()
 
     # ---- write
-    out = os.path.join(out_root, name)
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(os.path.join(out, 'tools'))
     NB, TB = 48, 64
@@ -607,22 +832,9 @@ def bake(name, out_root, work_root):
                  bounds=[lay['lo'], lay['hi']], triangles=lay['tris'][1])
         if 'tool' in inst:
             e['tool'] = inst['tool']
+        if 'actuator' in inst:
+            e['actuator'] = inst['actuator']
         inst_out.append(e)
-
-    def table(cw):
-        t = dict(tables[cw])
-        t.update(tool_mats)
-        t[DESK_MATERIAL[0]] = DESK_MATERIAL[1]
-        for old, new in RENAME.values():
-            if old in t:
-                t[new] = t[old]
-        for m, rules in OVERRIDES.items():
-            for value, ways in rules:
-                if m in t and (ways is None or cw in ways):
-                    t[m] = value
-        if 'capring' in t and 'accent' in t:   # every drum cap ringed in the accent orange (Cam's pick, round 3: B)
-            t['capring'] = t['accent']
-        return t
 
     def row(t):
         out = []
@@ -661,14 +873,17 @@ def bake(name, out_root, work_root):
         return r.stdout.strip() or None
     manifest = dict(
         format='vcad-viewer-scene', version=1, name='lymb-' + name, units='mm',
-        source=dict(arm=git(ARM), tools=git(TOOL), gryp=git(GRYP), vcad=git(REPO), rose_arm=rose_arm, pose=POSE),
+        source=dict(arm=git(ARM), tools=git(TOOL), gryp=git(GRYP), vcad=git(REPO), rose_arm=rose_arm, pose=POSE,
+                    **({'env': arm_env} if len(arm_env) > 1 else {})),
         slabs=slabs, links=links, joints=joints, instances=inst_out,
         materials=mat_names, colorways=ways, defaultColorway=colourways[0], variants=list(VARIANTS),
-        tools=tools_out,
+        tools=tools_out, actuators=info.get('actuators', []),
         mount=dict(link=link_names.index('tool'), origin=[round(v, 4) for v in tm], rotation=[list(r) for r in MOUNT_R]),
         camera=CAMERA, look=LOOK,
     )
     json.dump(manifest, open(os.path.join(out, 'scene.json'), 'w'), separators=(',', ':'))
+    if name in AR:
+        bake_ar(name, out, info, list(by_name.values()), mat_names, table)
     return manifest
 
 
@@ -695,14 +910,17 @@ def main():
     opt = lambda k, d: a[a.index(k) + 1] if k in a else d
     work_root = os.path.abspath(opt('--work', os.path.join(out_root, '.work')))
     names = [n for n in (a[a.index('--only') + 1:] if '--only' in a else list(ARMS)) if n in ARMS]
-    for tool in (VCAD, PACKER):
+    ar_only = '--ar-only' in a
+    for tool in (VCAD,) if ar_only else (VCAD, PACKER):
         if not os.path.exists(tool):
             raise SystemExit('%s is missing: cargo build --release -p vcad --bin vcad && cargo build --release '
                              '-p vcad-kernel-raytrace --features gpu --example bake_instanced' % tool)
     os.makedirs(work_root, exist_ok=True)
-    done = {n: bake(n, out_root, work_root) for n in names}
+    shutil.rmtree(os.path.join(work_root, 'src'), ignore_errors=True)   # a reused --work must not keep an older arm
+    done = {n: bake(n, out_root, work_root, ar_only) for n in names}
     for n, m in done.items():
-        report(out_root, n, m)
+        if m:
+            report(out_root, n, m)
 
 
 if __name__ == '__main__':
