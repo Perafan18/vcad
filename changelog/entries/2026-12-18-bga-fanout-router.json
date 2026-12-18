@@ -1,0 +1,14 @@
+{
+  "id": "2026-12-18-bga-fanout-router",
+  "version": "0.11.0",
+  "date": "2026-12-18",
+  "category": "feat",
+  "title": "BGA fanout in the router: vcad fanout / route --fanout",
+  "summary": "Via-in-pad BGA fanout from a JSON spec: GND and plane-rail ball microvias, ball-field webbing that keeps planes whole, and Voronoi power-rail regions, before routing.",
+  "features": [
+    "pcb",
+    "router",
+    "hdi"
+  ],
+  "mcpTools": []
+}

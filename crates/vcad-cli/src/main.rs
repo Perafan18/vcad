@@ -161,10 +161,29 @@ enum Commands {
         /// drop by microvia to the next. Laid as fixed copper.
         #[arg(long)]
         escape: Option<String>,
+        /// BGA fanout before routing, from a JSON spec (see `vcad fanout`):
+        /// via-in-pad ball vias, ball-field webbing and power-rail regions
+        #[arg(long, value_name = "SPEC.json")]
+        fanout: Option<PathBuf>,
         /// Print which nets would get a synthesized copper pour, on which layer,
         /// and why - then stop without routing
         #[arg(long)]
         explain_pours: bool,
+    },
+
+    /// BGA fanout: via-in-pad ball vias (GND to its plane, plane rails to
+    /// their region layer, signals to a signal layer or left to `route
+    /// --escape`), ball-field webbing and Voronoi power-rail regions. Prints
+    /// a summary, or with --loon the copper as a loon block.
+    Fanout {
+        /// Input .vcad or .loon file with a board
+        input: PathBuf,
+        /// Fanout spec (JSON): components, via, gnd_layer, signal_layer,
+        /// plane_rails, power_layer, rail_layers, board_rails, ...
+        spec: PathBuf,
+        /// Print the copper as EcadViaSpan / EcadTrace / EcadPourRect lines
+        #[arg(long)]
+        loon: bool,
     },
 
     /// Import a STEP file to .vcad format
@@ -872,6 +891,7 @@ fn run_command(cli: Cli) -> Result<()> {
             priority,
             only,
             escape,
+            fanout,
         }) => {
             route_file(
                 &input,
@@ -886,7 +906,11 @@ fn run_command(cli: Cli) -> Result<()> {
                 priority,
                 only,
                 escape.as_deref(),
+                fanout.as_deref(),
             )?;
+        }
+        Some(Commands::Fanout { input, spec, loon }) => {
+            fanout_file(&input, &spec, loon)?;
         }
         Some(Commands::Import {
             input,
@@ -1681,6 +1705,53 @@ fn plan_bga_escapes(
     (pcb.traces.len() - n0t, pcb.vias.len() - n0v)
 }
 
+fn load_fanout_spec(path: &std::path::Path) -> Result<vcad_ecad_pcb::router::fanout::FanoutSpec> {
+    let txt = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("fanout spec {}: {e}", path.display()))?;
+    serde_json::from_str(&txt).map_err(|e| anyhow::anyhow!("fanout spec {}: {e}", path.display()))
+}
+
+fn report_fanout(p: &vcad_ecad_pcb::router::fanout::FanoutPlan) {
+    if !p.missing.is_empty() {
+        eprintln!("warning: fanout: not on the board: {:?}", p.missing);
+    }
+    if p.existing > 0 {
+        eprintln!(
+            "warning: fanout: {} balls already had a via (an old fanout block in the board?) - not duplicated",
+            p.existing
+        );
+    }
+    for (layer, r) in &p.layers {
+        progress(format!(
+            "fanout: {layer:?}: {} rails, joined {} stray patches; still split: {:?}",
+            r.rails, r.joined, r.still_split
+        ));
+    }
+    progress(format!(
+        "fanout: {} signal microvias ({} left to escape), {} GND, {} power, {} ball-field links, {} region rects",
+        p.signal,
+        p.signal_left,
+        p.gnd,
+        p.power,
+        p.traces.len(),
+        p.zones.len()
+    ));
+}
+
+fn fanout_file(input: &PathBuf, spec: &std::path::Path, loon: bool) -> Result<()> {
+    let doc = load_vcad_document(input)?;
+    let pcb = doc
+        .pcb
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("{} has no board (EcadBoard)", input.display()))?;
+    let plan = vcad_ecad_pcb::router::fanout::plan(&pcb, &load_fanout_spec(spec)?);
+    report_fanout(&plan);
+    if loon {
+        print!("{}", plan.to_loon());
+    }
+    Ok(())
+}
+
 /// Route checkpoints: each finished phase saved next to the output
 /// (`<out>.ckpt/<phase>.json`) under a hash of the routing input (board,
 /// options, width). A rerun with the same input resumes after the last phase
@@ -1770,6 +1841,7 @@ fn route_file(
     priority: Vec<String>,
     only: Vec<String>,
     escape: Option<&str>,
+    fanout: Option<&std::path::Path>,
 ) -> Result<()> {
     use vcad_ir::ecad::{CopperSource, Trace};
     // RUST_LOG=info shows the router's own account (legalization, pruning)
@@ -1780,6 +1852,13 @@ fn route_file(
         .pcb
         .clone()
         .ok_or_else(|| anyhow::anyhow!("{} has no board (EcadBoard)", input.display()))?;
+    if let Some(spec) = fanout {
+        // before everything else: the via-in-pad pad growth, the pour
+        // bookkeeping, the escape's skips and the written board all see it
+        let plan = vcad_ecad_pcb::router::fanout::plan(&pcb, &load_fanout_spec(spec)?);
+        report_fanout(&plan);
+        plan.apply(&mut pcb);
+    }
     let w = width.unwrap_or(pcb.rules.default_rules.trace_width);
     let t0 = std::time::Instant::now();
     let microvia: Option<(f64, f64)> = match microvia {
