@@ -515,7 +515,7 @@ impl RasterParts {
         studio: Option<Studio>,
         eye: [f32; 3],
         scene_lights: &[kosm_render::gpu::GpuAreaLight],
-        props: &[([[f32; 4]; 3], bool)],
+        props: &[([[f32; 4]; 3], bool, f32)],
         stage: crate::raster::Stage,
     ) -> Self {
         let mut rows: Vec<([[f32; 4]; 3], bool, f32)> = rig
@@ -535,7 +535,7 @@ impl RasterParts {
                 ([row(0), row(1), row(2)], shown, opacity)
             })
             .collect();
-        rows.extend(props.iter().map(|(r, shown)| (*r, *shown, 1.0)));
+        rows.extend(props.iter().copied());
         let (lights, fill, floor, focus) = match studio {
             Some(st) => {
                 let az = (eye[1] - st.center[1]).atan2(eye[0] - st.center[0]);
@@ -697,7 +697,7 @@ pub struct Renderer {
     studio_azimuth: f32,
     /// Props drawn by the raster tier after the scene (the scale
     /// reference): each one's local -> world rows and whether it is shown.
-    props: Vec<([[f32; 4]; 3], bool)>,
+    props: Vec<([[f32; 4]; 3], bool, f32)>,
     /// The bench and the reach shell (raster tier).
     stage: crate::raster::Stage,
 }
@@ -1340,6 +1340,7 @@ impl Renderer {
                 [0.0, 0.0, 1.0, 0.0],
             ],
             false,
+            1.0,
         );
         self.props = vec![hidden; if ok { count as usize } else { 0 }];
         self.pose_dirty = true;
@@ -1361,6 +1362,15 @@ impl Renderer {
         }
         p.1 = shown;
         self.pose_dirty = true;
+    }
+
+    /// Prop `k`'s opacity, 0..1: below 1 it dithers out in the raster tier, as a fading instance does.
+    #[wasm_bindgen(js_name = setPropOpacity)]
+    pub fn set_prop_opacity(&mut self, k: u32, opacity: f32) {
+        if let Some(p) = self.props.get_mut(k as usize) {
+            p.2 = opacity.clamp(0.0, 1.0);
+            self.pose_dirty = true;
+        }
     }
 
     /// The bench under the product (raster tier, studio look): a rounded

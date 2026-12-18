@@ -402,6 +402,41 @@ def thin(V, F, label=''):
     return V, F
 
 
+def split_motors(soup_, links, link_name, actuators):
+    """Split a link's motor-can soup ('actuator' material) into one soup per actuator: each connected piece goes to
+    the nearest joint origin among the link's own joint and its children's (the joints whose motors it can hold).
+    -> [(actuator name, soup)]; pieces with no named actuator near them stay with the link (key None)."""
+    import numpy as np
+    by_joint = {a['joint']: a['name'] for a in actuators}
+    cands = [(l['joint'], np.array(l['origin'])) for l in links
+             if l.get('joint') in by_joint and (l['name'] == link_name or l['parent'] == link_name)]
+    if not cands or not len(soup_):
+        return [(None, soup_)]
+    P = soup_[:, :9].reshape(-1, 3, 3)
+    # Connected pieces: triangles sharing a corner (welded at 1 um).
+    _, weld = np.unique(np.round(P.reshape(-1, 3) * 1e3).astype(np.int64), axis=0, return_inverse=True)
+    weld = weld.reshape(-1, 3)
+    parent = list(range(int(weld.max()) + 1))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for a, b, c in weld:
+        ra, rb, rc = find(a), find(b), find(c)
+        parent[rb] = ra
+        parent[find(rc)] = ra
+    piece = np.array([find(a) for a in weld[:, 0]])
+    out = {}
+    for pc in np.unique(piece):
+        sel = piece == pc
+        c = P[sel].reshape(-1, 3).mean(0)
+        j = min(cands, key=lambda jc: np.linalg.norm(c - jc[1]))[0]
+        out.setdefault(by_joint[j], []).append(soup_[sel])
+    return [(k, np.concatenate(v)) for k, v in out.items()]
+
+
 def soup(V, F, crease_deg=CREASE_DEG):
     """Triangle soup with a shading normal per corner: (n, 18) float32, nine position floats then nine normal.
     Vertices are welded by position first; a corner's normal is the angle-weighted mean of the faces round its
@@ -495,7 +530,8 @@ def bake(name, out_root, work_root):
         return mat_names.index(m)
 
     # ---- geometry: one instance per link, then the desk, the bare flange, and each tool
-    instances = []      # dict(name, link, tool?, meshes=[(soup, material index)])
+    instances = []      # dict(name, link, tool?, actuator?, meshes=[(soup, material index)])
+    motors = []         # the motor cans, packed after the links
     for part in info['parts']:
         loon_path = os.path.join(work, part['loon'])
         text = open(loon_path).read()
@@ -509,12 +545,28 @@ def bake(name, out_root, work_root):
         for root, mat in roots:
             mat = next((new for pre, (old, new) in RENAME.items() if root.startswith(pre) and mat == old), mat)
             groups.setdefault(mat, []).append(soup(*thin(*meshes[root], label=root)))
+        # Motor cans ride as instances of their own, so the exploded view can slide each out of its link.
+        cans = {}
+        if 'actuator' in groups and 'tool' not in part:
+            keep = []
+            for act, sp in split_motors(np.concatenate(groups.pop('actuator')), info['links'], part['link'],
+                                        info.get('actuators', [])):
+                if act is None:
+                    keep.append(sp)
+                else:
+                    cans[act] = sp
+            if keep:
+                groups['actuator'] = keep
         inst = dict(name=part['name'], link=part['link'], meshes=[(np.concatenate(v), mat_index(m)) for m, v in groups.items()])
         if 'tool' in part:
             inst['tool'] = part['tool']
         instances.append(inst)
+        for act, sp in cans.items():
+            motors.append(dict(name='%s-%s' % (part['name'], act.split()[0]), link=part['link'], actuator=act,
+                               meshes=[(sp, mat_index('actuator'))]))
         log('[%s] %-7s %7d triangles  %s' % (name, part['name'], sum(len(s) for s, _ in inst['meshes']), ' '.join(sorted(groups))))
     bare = instances.pop()
+    instances.extend(motors)
     desk_mat = mat_index(DESK_MATERIAL[0])
     instances.append(dict(name='desk', link=None, meshes=[(box_soup(*DESK), desk_mat)]))
     instances.append(bare)
@@ -616,6 +668,8 @@ def bake(name, out_root, work_root):
                  bounds=[lay['lo'], lay['hi']], triangles=lay['tris'][1])
         if 'tool' in inst:
             e['tool'] = inst['tool']
+        if 'actuator' in inst:
+            e['actuator'] = inst['actuator']
         inst_out.append(e)
 
     def table(cw):

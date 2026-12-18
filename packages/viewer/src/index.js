@@ -393,7 +393,9 @@ const ease = (t) => 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, Math.max(0, t)));
 // a bench, a scale reference, a reach shell; and the exploded view and a
 // lens-mount tool swap, which move the rig itself and so show in both tiers.
 
-const EXPLODE_GAP = 0.085; // the gap opened at each joint at t = 1, a share of the arm's rest diagonal
+const EXPLODE_GAP = 0.035; // the gap opened at each joint at t = 1, a share of the arm's rest diagonal
+const MUG_FADE_T = 0.3; // the scale reference has faded out by this explode t
+const EXPLODE_CLEAR = 0.02; // a motor can's clearance from the body it slides out of, same share
 const SWAP_MS = 1400; // a swapTool's default length
 const SWAP_TWIST = 45 * DEG; // the lens-mount turn
 const SWAP_BACK = 0.45; // how far a tool backs off its mount, a share of its own length
@@ -762,6 +764,8 @@ class Viewer {
     this.scene = { base, manifest, tools: new Map() };
     this.sceneUrl = url;
     this._offsets = new Map();
+    this._explodeSigns = null;
+    this._cans = null;
     this.isReady = false;
     if (tool) {
       this._writeTool(manifest.tools[tool], chunk);
@@ -1138,6 +1142,8 @@ class Viewer {
       const a = Math.atan2(y, x);
       const [c, s] = [Math.cos(a), Math.sin(a)];
       R.setPropPose(k, new Float32Array([c, -s, 0, x, s, c, 0, y, 0, 0, 1, 0]), shown);
+      // Out of the way of the exploded view: gone by a third of the way open.
+      R.setPropOpacity?.(k, this._propOpacity());
     });
   }
 
@@ -1155,9 +1161,13 @@ class Viewer {
 
   // Points the 'product' fit keeps in frame besides the arm: a shown scale reference, and the reach shell
   // when asked to.
+  _propOpacity() {
+    return Math.max(0, 1 - this.explodeT / MUG_FADE_T);
+  }
+
   _stagePoints() {
     const pts = [];
-    if (this.scaleRef) {
+    if (this.scaleRef && this._propOpacity() > 0) {
       const ref = SCALE_REFS[this.scaleRef.id];
       const [x, y] = this.scaleRef.opts.at ?? SCALE_REF_AT;
       const r = ref.diameter / 2 + 30; // the handle
@@ -1183,6 +1193,7 @@ class Viewer {
     if (t === this.explodeT) return;
     this.explodeT = t;
     if (t > 0 && this.hand) this.hand = null;
+    this._fitSnap = true; // the framing follows t as set (the page's scroll is already smooth)
     this._applyExplode();
     this._fitKick();
     this._invalidate();
@@ -1192,29 +1203,91 @@ class Viewer {
     const k = this.kin;
     if (!k || !this.renderer) return;
     const t = this.explodeT;
-    const was = k.slides.some((s) => s[0] || s[1] || s[2]);
+    const was = k.slides.some((v) => v[0] || v[1] || v[2]) || this._cans?.some((c) => c.s);
     if (!t && !was) return;
-    const T0 = k.fk(k.q, null);
-    const gap = EXPLODE_GAP * this._armDiag() * t;
+    if (!t) this._explodeSigns = null;
+    const plan = this._explodePlan();
     k.links.forEach((l, i) => {
-      let s = [0, 0, 0];
-      if (gap && l.parent >= 0) {
-        const d = sub(apply(T0[i], l.origin), apply(T0[l.parent], k.links[l.parent].origin));
-        const len = Math.hypot(d[0], d[1], d[2]);
-        s = len > 1e-6 ? scale(d, gap / len) : [0, 0, gap];
+      const v = scale(plan.sep[i], plan.gap[i] * t);
+      k.slides[i] = v;
+      this.renderer.setLinkSlide(i, v[0], v[1], v[2]);
+    });
+    for (const c of plan.cans) {
+      if (this.swapping?.touched.has(c.i)) continue;
+      const m = { r: IDENT.r, t: scale(c.dir, c.s * t) };
+      if (t) this._offsets.set(c.i, m);
+      else this._offsets.delete(c.i);
+      this.renderer.setInstanceOffset(c.i, t ? rows12(m) : []);
+    }
+    this._cans = plan.cans.map((c) => ({ ...c, s: c.s * t }));
+    if (this.props?.length) this._applyStage();
+  }
+
+  // The exploded view at t = 1, posed as the arm is now: per link the direction it slides (world, away from its
+  // parent's body) and how far; per motor can, its own-frame direction and distance. The base stays put; every
+  // joint opens the same modest gap, plus room for a can that slides out along the chain into it (J1, the rolls).
+  _explodePlan() {
+    const k = this.kin;
+    const m = this.scene.manifest;
+    const diag = this._armDiag();
+    const g = EXPLODE_GAP * diag;
+    const clear = EXPLODE_CLEAR * diag;
+    const T0 = k.fk(k.q, null);
+    // Each link's own body (no cans), rest frame.
+    const body = k.links.map(() => [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]]);
+    m.instances.forEach((n) => {
+      if (n.link == null || n.actuator || isSet(n) || (n.tool !== undefined && n.tool !== (this.tool ?? null))) return;
+      const [lo, hi] = body[n.link];
+      for (let q = 0; q < 3; q++) (lo[q] = Math.min(lo[q], n.bounds[0][q])), (hi[q] = Math.max(hi[q], n.bounds[1][q]));
+    });
+    const has = (b) => b[0][0] <= b[1][0];
+    const centre = (b) => scale(add(b[0], b[1]), 0.5);
+    const corners = (b) => Array.from({ length: 8 }, (_, c) => [b[c & 1][0], b[(c >> 1) & 1][1], b[(c >> 2) & 1][2]]);
+    const posed = k.links.map((l, i) => apply(T0[i], has(body[i]) ? centre(body[i]) : l.origin));
+    const sep = k.links.map((l, i) => {
+      if (l.parent < 0) return [0, 0, 0];
+      let d = sub(posed[i], posed[l.parent]);
+      if (Math.hypot(...d) < 1e-6) d = sub(apply(T0[i], l.origin), apply(T0[l.parent], k.links[l.parent].origin));
+      return Math.hypot(...d) < 1e-6 ? [0, 0, 1] : norm(d);
+    });
+    const gap = k.links.map((l) => (l.parent < 0 ? 0 : g));
+    const signs = (this._explodeSigns ??= new Map());
+    const cans = [];
+    m.instances.forEach((n, i) => {
+      if (!n.actuator || n.link == null) return;
+      const a = m.actuators?.find((x) => x.name === n.actuator);
+      const jl = m.joints.find((j) => j.name === a?.joint)?.link;
+      const axis = jl != null ? k.links[jl].axis : null;
+      if (!axis) return;
+      const ax = norm(axis);
+      const cc = centre(n.bounds);
+      const ext = sub(n.bounds[1], n.bounds[0]);
+      const len = Math.abs(ax[0]) * ext[0] + Math.abs(ax[1]) * ext[1] + Math.abs(ax[2]) * ext[2];
+      const P = n.link;
+      const aw = sub(apply(T0[P], add(cc, ax)), apply(T0[P], cc));
+      // Along the chain (J1 under the turret, the roll joints): into the joint's own gap, opened wider to fit it.
+      const axial = jl !== P && Math.abs(dot(aw, sep[jl])) > 0.8;
+      if (!signs.has(i)) {
+        const eye = this.cam?.eye;
+        const toward = axial ? dot(aw, sep[jl]) : eye ? dot(aw, sub(eye, apply(T0[P], cc))) : 1;
+        signs.set(i, toward >= 0 ? 1 : -1);
       }
-      k.slides[i] = s;
-      this.renderer.setLinkSlide(i, s[0], s[1], s[2]);
+      const dir = scale(ax, signs.get(i));
+      const reach = (b) => Math.max(...corners(b).map((c) => dot(sub(c, cc), dir)));
+      // Clear of its own link and the links either side (a turret drum or a joint cover can wrap a neighbour's
+      // can), except the one it slides into along the chain.
+      const near = k.links.map((l, q) => q).filter((q) => has(body[q]) && q !== (axial ? jl : -1)
+        && (q === P || q === k.links[P].parent || k.links[q].parent === P));
+      const out = Math.max(0, ...near.map((q) => reach(body[q])));
+      const s = out + clear + len / 2;
+      if (axial && has(body[jl])) {
+        const face = Math.min(...corners(body[jl]).map((c) => dot(sub(c, cc), dir)));
+        gap[jl] = Math.max(gap[jl], out + 2 * clear + len - face);
+      }
+      const perp = [0, 1, 2].filter((q) => Math.abs(ax[q]) < 0.5).map((q) => ext[q] / 2);
+      cans.push({ i, name: n.actuator, dir, s, r: perp.length ? Math.max(...perp) : len / 2 });
     });
-    // Actuators baked as instances of their own (`actuator` on an instance) also slide out of their shell, along
-    // their joint's axis.
-    this.scene.manifest.instances.forEach((n, i) => {
-      if (!n.actuator || n.link == null || this.swapping?.touched.has(i)) return;
-      const ax = norm(k.links[n.link].axis ?? [0, 0, 1]);
-      const m = { r: IDENT.r, t: scale(ax, 0.6 * gap) };
-      this._offsets.set(i, m);
-      this.renderer.setInstanceOffset(i, gap ? rows12(m) : []);
-    });
+    return { sep, gap, cans };
   }
 
   /**
@@ -1228,8 +1301,9 @@ class Viewer {
     return m.joints.map((j) => ({ name: j.name.split('_')[0], joint: j.name, model: null }));
   }
 
-  // A world point for `name`: an actuator (by name or joint), a joint (on its axis), or an instance / link (its
-  // posed bounds' centre); exploded and posed as drawn now.
+  // A world point for `name`, and a radius (mm) when it is a motor can: an actuator (its can when the scene
+  // bakes one, else its joint's axis), a joint (on its axis), or an instance / link (its posed bounds' centre);
+  // exploded and posed as drawn now.
   _partPoint(name) {
     const m = this.scene.manifest;
     const k = this.kin;
@@ -1251,21 +1325,41 @@ class Viewer {
           for (let q = 0; q < 3; q++) (lo[q] = Math.min(lo[q], p[q])), (hi[q] = Math.max(hi[q], p[q]));
         }
       }
-      return scale(add(lo, hi), 0.5);
+      let r = 0;
+      if (own.length) {
+        // The can's radius: its rest bounds across its joint's axis.
+        const ax = norm(m.links[joint?.link]?.axis ?? [0, 0, 1]);
+        for (const [n] of own) {
+          const e = sub(n.bounds[1], n.bounds[0]);
+          for (let q = 0; q < 3; q++) if (Math.abs(ax[q]) < 0.5) r = Math.max(r, e[q] / 2);
+        }
+      }
+      return { p: scale(add(lo, hi), 0.5), r };
     }
-    if (joint) return apply(T[joint.link], k.links[joint.link].origin);
+    if (joint) return { p: apply(T[joint.link], k.links[joint.link].origin), r: 0 };
     return null;
   }
 
   /**
-   * Where part `name` is on the canvas, in CSS px within it: an actuator from getParts() (its joint's axis, or
-   * its own instance when the scene bakes one), a joint ('J2'), an instance or a link. Null if there is no such
-   * part or it is behind the eye. Follows the pose, the explode and the camera.
+   * Where part `name` is on the canvas, in CSS px within it: `[x, y, r]`, the centre and, for a motor can, its
+   * radius on screen (0 for anything else), so a leader line can start at the can's edge. `name` is an actuator
+   * from getParts() (its can when the scene bakes one, else its joint's axis), a joint ('J2'), an instance or a
+   * link. Null if there is no such part or it is behind the eye. Follows the pose, the explode and the camera.
    */
   partScreen(name) {
     if (this.dead || !this.scene || !this.cam) return null;
-    const p = this._partPoint(name);
-    return p ? this._project(p) : null;
+    const q = this._partPoint(name);
+    const c = q && this._project(q.p);
+    if (!c) return null;
+    const e = q.r ? this._project(add(q.p, scale(this.cam.u, q.r))) : null;
+    return [c[0], c[1], e ? Math.hypot(e[0] - c[0], e[1] - c[1]) : 0];
+  }
+
+  /** How far part `name` is from the eye along the view, mm (smaller is nearer), or null. For label priority. */
+  partDepth(name) {
+    if (this.dead || !this.scene || !this.cam) return null;
+    const q = this._partPoint(name);
+    return q ? dot(sub(q.p, this.cam.eye), this.cam.f) : null;
   }
 
   // An instance's world pose: its link's (exploded) pose after its own offset.
@@ -1794,7 +1888,9 @@ class Viewer {
       // Ease toward the pose's framing, backing off quicker than closing in so a move clips for a frame at most.
       const now = performance.now();
       let cur = this._fitCur;
-      if (!cur) cur = goal;
+      const snap = this._fitSnap;
+      this._fitSnap = false;
+      if (!cur || snap) cur = goal;
       else {
         const dt = Math.min(100, now - this._fitT);
         const a = 1 - Math.exp(-dt / (goal.d > cur.d ? FIT_EASE_OUT_MS : FIT_EASE_IN_MS));
@@ -2259,6 +2355,7 @@ export async function createViewer(canvas, opts = {}) {
     setExplode: (t) => v.setExplode(t),
     getParts: () => v.getParts(),
     partScreen: (name) => v.partScreen(name),
+    partDepth: (name) => v.partDepth(name),
     swapTool: (id, opts) => v.swapTool(id, opts),
     stop: () => v.stop(),
     resize: () => v.resize(),
