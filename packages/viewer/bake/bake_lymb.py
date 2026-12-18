@@ -336,6 +336,7 @@ import gryp3, gryp4
 g = gryp4.Gryp4(sys.argv[2], float(sys.argv[3]), detail=False)      # detail=False, as gryp's own renders: no teeth
 z = %r - g.seat()
 print(gryp3.MATS)
+print(';; jaw %%r %%r' %% (g.q, g.TRAVEL))     # half the opening as posed, and its most
 print(g.loon(sys.argv[4], prefix='g', tag='bake-' + sys.argv[2], t=(0.0, 0.0, z), skip=('chuk_tool_plate',),
              place=lambda b: '[translate 0 0 %%.4f %%s]' %% (z, b)))
 """ % CHUK_FACE
@@ -361,17 +362,24 @@ def gryp4_parts(size, opening, work):
         lets[key] = rest.strip()
         i = e
     items = [(key[2:], lets[key], mat) for key, mat in re.findall(r'\[root (\S+) "([^"]+)"\]', src)]
-    return mats, items
+    q, travel = (float(v) for v in re.search(r';; jaw (\S+) (\S+)', src).groups())
+    return mats, items, dict(q=q, travel=travel)
 
 
 def tool_parts(tool, spec, chuk_arm, work):
-    """The chuk + tool in the chuk frame (mm). -> (materials, [(name, loon solid, material)])."""
+    """The chuk + tool in the chuk frame (mm). -> (materials, [(name, loon solid, material)], jaw or None), jaw the
+    gryp's opening as posed (gryp4_parts)."""
     if not isinstance(spec, tuple):
-        return posed_parts(gen('gen_chuk.py', '--arm', chuk_arm, '--tool', '--locked', '--knub', spec), {})
+        return posed_parts(gen('gen_chuk.py', '--arm', chuk_arm, '--tool', '--locked', '--knub', spec), {}) + (None,)
     mats, items = posed_parts(gen('gen_chuk.py', '--arm', chuk_arm, '--tool', '--locked'), {})
-    m, ps = gryp4_parts(spec[0], spec[1], work)
+    m, ps, jaw = gryp4_parts(spec[0], spec[1], work)
     mats.update(m)
-    return mats, items + ps
+    return mats, items + ps, jaw
+
+
+# The gryp's moving parts, one set per side (gryp4: each translates along its X by -q on the l side, +q on the r):
+# baked as instances of their own so the viewer can open and close the jaws.
+JAW_PART = re.compile(r'(rack|carrier|finger|jaw|pad)_([lr])$')
 
 
 # ---------------------------------------------------------------- meshes
@@ -719,10 +727,13 @@ def bake(name, out_root, work_root, ar_only=False):
     Rm = np.array(MOUNT_R)
     tm = np.array(info['mount']) * 1e3
     tool_mats = {}
+    jaws = {}           # tool id -> its jaw joint (manifest tools[id].jaw)
     for tool, spec_t in tools.items():
-        mats, items = tool_parts(tool, spec_t, chuk_arm, work)
+        mats, items, jaw = tool_parts(tool, spec_t, chuk_arm, work)
         tool_mats.update({'tool_' + k: v for k, v in mats.items()})
         lets, roots, groups = [], [], {}
+        side_groups = {'l': {}, 'r': {}}      # the jaws' parts, when the tool has jaws
+        pads = {}
         for pname, body, mat in items:
             if pname == 'knub_ball':
                 V, F = csg_mesh(body)
@@ -738,10 +749,31 @@ def bake(name, out_root, work_root, ar_only=False):
             raise SystemExit('tool %s: meshes %s for roots %s' % (tool, sorted(meshes), sorted(r for r, _ in roots)))
         for pname, mat in roots:
             V, F = meshes['t_' + pname]
-            groups.setdefault(mat, []).append(soup(V @ Rm.T + tm, F))     # chuk frame -> tool link's rest frame
+            V = V @ Rm.T + tm                                             # chuk frame -> tool link's rest frame
+            side = JAW_PART.match(pname) if jaw else None
+            if side and side.group(1) == 'pad':
+                pads[side.group(2)] = (V.min(0), V.max(0))
+            (side_groups[side.group(2)] if side else groups).setdefault(mat, []).append(soup(V, F))
         instances.append(dict(name='tool-' + tool, link='tool', tool=tool,
                               meshes=[(np.concatenate(v), mat_index(m)) for m, v in groups.items()]))
         log('[%s] tool %-5s %7d triangles  %s' % (name, tool, sum(len(s) for s, _ in instances[-1]['meshes']), ' '.join(sorted(groups))))
+        if jaw:
+            # The jaw joint, in the tool link's rest frame: gryp X (the jaws' travel) is MOUNT_R's first column. Its
+            # value is the gap between the pads' faces (mm), which is what closes on a part.
+            axis = Rm[:, 0]
+            (ll, lh), (rl, rh) = pads['l'], pads['r']
+            lo_l, hi_r = float(lh @ axis), float(rl @ axis)                # l moves -axis, r +axis as it opens
+            gap = hi_r - lo_l
+            grip = (lh + rl) / 2                                         # between the pads' inner faces, mid height
+            grip = [(float(ll[k]) + float(rh[k])) / 2 if abs(axis[k]) < 0.5 else float(grip[k]) for k in range(3)]
+            jaws[tool] = dict(name='jaw', axis=[float(v) for v in axis], value=round(gap, 3),
+                              range=[round(gap - 2 * jaw['q'], 3), round(gap + 2 * (jaw['travel'] - jaw['q']), 3)],
+                              grip=[round(v, 3) for v in grip])
+            for sd, sign in (('l', -1), ('r', 1)):
+                instances.append(dict(name='tool-%s-jaw_%s' % (tool, sd), link='tool', tool=tool, jaw=sign,
+                                      meshes=[(np.concatenate(v), mat_index(m)) for m, v in side_groups[sd].items()]))
+            log('[%s] tool %-5s jaw: pads %.1f mm apart (range %s), grip at %s'
+                % (name, tool, gap, jaws[tool]['range'], jaws[tool]['grip']))
 
     def table(cw):
         t = dict(tables[cw])
@@ -812,6 +844,8 @@ def bake(name, out_root, work_root, ar_only=False):
             e = write_slab(os.path.join(out, fn), raw[first * stride:end * stride], stride)
             e.update(url=fn, offset=first * stride)
             entry[key] = e
+        if t in jaws:
+            entry['jaw'] = jaws[t]
         tools_out[t] = entry
 
     link_names = [l['name'] for l in info['links']]
@@ -834,6 +868,8 @@ def bake(name, out_root, work_root, ar_only=False):
             e['tool'] = inst['tool']
         if 'actuator' in inst:
             e['actuator'] = inst['actuator']
+        if 'jaw' in inst:
+            e['jaw'] = inst['jaw']
         inst_out.append(e)
 
     def row(t):
