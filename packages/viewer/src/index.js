@@ -383,6 +383,9 @@ const HOLD_AFTER_SETTLE_MS = 1500;
 const RESUME_MS = 3000; // after a hand lets go, before the loop picks up again
 const FIT_EASE_OUT_MS = 70; // 'product' fit: time constant backing off (the arm reaching out)
 const FIT_EASE_IN_MS = 320; // and closing in
+// A content change (a tool swapped on, a prop shown or carried) reframes on a critically damped spring instead:
+// it starts from rest and settles in about 0.8 s, so the camera never jumps out.
+const FIT_SOFT_RATE = 7; // 1/s
 const GRAB_RADIUS_PX = 56; // how close to the tool a press grabs it (CSS px)
 
 const ease = (t) => 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, Math.max(0, t)));
@@ -403,15 +406,11 @@ const STAGE_FADE_MS = 450; // bench / reach fade
 // Page colours per studio theme, with the bench's and the reach shell's defaults (display-encoded rgb).
 const BENCH_COLOR = { dark: [0.11, 0.097, 0.084], light: [0.855, 0.825, 0.77] };
 const REACH_STYLE = { dark: { color: [0.96, 0.92, 0.86], opacity: 0.16 }, light: { color: [0.2, 0.17, 0.14], opacity: 0.13 } };
-// Everyday objects, modelled here (mm, Z up, standing on the floor at the origin): for scale beside the base
-// (setScaleRef) and as props the gryp can carry (placeProp, grabProp). `diameter` is the width across (a block's
-// side), `height` its height. Materials are colourway rows.
-const SCALE_REFS = {
-  mug: { shape: 'mug', diameter: 82, height: 95, material: [0.72, 0.71, 0.69, 0, 0.32, 0.25, 0.08, 0] },
-  can: { shape: 'can', diameter: 66, height: 122, material: [0.86, 0.86, 0.88, 1, 0.26, 0, 0, 0] },
-  block: { shape: 'block', diameter: 50, height: 50, material: [0.7, 0.52, 0.33, 0, 0.62, 0, 0, 0] },
-};
-const PROP_SHAPES = { mug: (r) => mugTriangles(r), can: (r) => canTriangles(r), block: (r) => blockTriangles(r) };
+// Props: objects on the floor for scale (setScaleRef) or for the tool to carry (placeProp, grabProp). A scene lists
+// its own in scene.json `props` (id -> { url } of a GLB beside it, or { builtin }); the built-in one is a plain mug,
+// modelled here (mm, Z up, standing on the floor at the origin), which a scene without `props` gets.
+const BUILTIN_PROPS = { mug: { diameter: 82, height: 95, material: [0.72, 0.71, 0.69, 0, 0.32, 0.25, 0.08, 0] } };
+const PROP_FADE_MS = 400; // a prop shown or taken away fades this long
 const PROP_SETTLE_MS = 160; // a released prop above the floor eases down this long per 10 mm (at least)
 // Where a scale reference stands, from the base's axis: beside its foot, toward the default camera.
 const SCALE_REF_AT = [-70, -215];
@@ -520,66 +519,92 @@ function mugTriangles({ diameter, height }) {
   return tris;
 }
 
-// A lathed profile ([r, z, nr, nz] points, outward normals) as triangles, `seg` round.
-function lathe(prof, seg) {
-  const tris = [];
-  const ring = (k, j) => {
-    const [r, z, nr, nz] = prof[k];
-    const a = (j / seg) * 2 * Math.PI;
-    const c = Math.cos(a);
-    const s = Math.sin(a);
-    return [[r * c, r * s, z], [nr * c, nr * s, nz]];
+// A GLB's triangles in the viewer's frame (glTF's Y-up metres -> Z-up mm): { groups: [{ tris, material }],
+// materials: [colourway rows] }. Plain glTF 2.0: triangle primitives with float positions (normals optional,
+// else flat), any index type, node transforms, metallic-roughness materials (+ clearcoat). No compression.
+function readGlb(buf) {
+  const dv = new DataView(buf);
+  if (dv.getUint32(0, true) !== 0x46546c67) throw new Error('not a GLB');
+  let json = null;
+  let bin = null;
+  for (let at = 12; at < buf.byteLength; ) {
+    const len = dv.getUint32(at, true);
+    const type = dv.getUint32(at + 4, true);
+    if (type === 0x4e4f534a) json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, at + 8, len)));
+    else if (type === 0x004e4942) bin = buf.slice(at + 8, at + 8 + len);
+    at += 8 + len;
+  }
+  const doc = json;
+  const access = (k) => {
+    const a = doc.accessors[k];
+    const v = doc.bufferViews[a.bufferView];
+    const n = { SCALAR: 1, VEC3: 3 }[a.type];
+    const T = { 5121: Uint8Array, 5123: Uint16Array, 5125: Uint32Array, 5126: Float32Array }[a.componentType];
+    const off = (v.byteOffset ?? 0) + (a.byteOffset ?? 0);
+    const stride = v.byteStride ? v.byteStride / T.BYTES_PER_ELEMENT : n;
+    const src = new T(bin, off, (a.count - 1) * stride + n);
+    return (i) => (n === 1 ? src[i * stride] : [src[i * stride], src[i * stride + 1], src[i * stride + 2]]);
   };
-  for (let k = 0; k + 1 < prof.length; k++) {
-    for (let j = 0; j < seg; j++) {
-      const a = ring(k, j);
-      const b = ring(k, j + 1);
-      const c = ring(k + 1, j + 1);
-      const d = ring(k + 1, j);
-      tris.push([a, b, c], [a, c, d]);
+  // Column-major 4x4s, as glTF writes them.
+  const mul4 = (a, b) => {
+    const o = new Array(16).fill(0);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
+    return o;
+  };
+  const local = (nd) => {
+    if (nd.matrix) return nd.matrix;
+    const [x, y, z, w] = nd.rotation ?? [0, 0, 0, 1];
+    const [sx, sy, sz] = nd.scale ?? [1, 1, 1];
+    const [tx, ty, tz] = nd.translation ?? [0, 0, 0];
+    return [
+      (1 - 2 * (y * y + z * z)) * sx, 2 * (x * y + z * w) * sx, 2 * (x * z - y * w) * sx, 0,
+      2 * (x * y - z * w) * sy, (1 - 2 * (x * x + z * z)) * sy, 2 * (y * z + x * w) * sy, 0,
+      2 * (x * z + y * w) * sz, 2 * (y * z - x * w) * sz, (1 - 2 * (x * x + y * y)) * sz, 0,
+      tx, ty, tz, 1,
+    ];
+  };
+  const xf = (m, p, w) => [0, 1, 2].map((r) => m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + w * m[12 + r]);
+  // glTF (x, y, z) m -> viewer (x, -z, y) mm
+  const toV = (p, k) => [p[0] * k, -p[2] * k, p[1] * k];
+  const groups = new Map();
+  const walk = (k, parent) => {
+    const nd = doc.nodes[k];
+    const m = mul4(parent, local(nd));
+    for (const prim of nd.mesh != null ? doc.meshes[nd.mesh].primitives : []) {
+      if ((prim.mode ?? 4) !== 4) continue;
+      const P = access(prim.attributes.POSITION);
+      const N = prim.attributes.NORMAL != null ? access(prim.attributes.NORMAL) : null;
+      const I = prim.indices != null ? access(prim.indices) : (i) => i;
+      const count = prim.indices != null ? doc.accessors[prim.indices].count : doc.accessors[prim.attributes.POSITION].count;
+      const tris = groups.get(prim.material ?? -1) ?? [];
+      groups.set(prim.material ?? -1, tris);
+      for (let t = 0; t + 2 < count; t += 3) {
+        const c = [0, 1, 2].map((e) => toV(xf(m, P(I(t + e)), 1), 1000));
+        const flat = norm(cross(sub(c[1], c[0]), sub(c[2], c[0])));
+        tris.push(c.map((p, e) => [p, N ? norm(toV(xf(m, N(I(t + e)), 0), 1)) : flat]));
+      }
     }
-  }
-  return tris;
-}
-
-// A drinks can, Ø`diameter` x `height`: a domed foot, a straight wall, a necked shoulder and the rolled rim round a
-// recessed lid.
-function canTriangles({ diameter, height }) {
-  const R = diameter / 2;
-  const prof = [];
-  const P = (r, z, nr, nz) => prof.push([r, z, nr, nz]);
-  P(0, 4, 0, -1);
-  P(R - 9, 2, 0.2, -1);
-  P(R - 6, 0, 0, -1);
-  for (let k = 0; k <= 3; k++) {
-    const a = -Math.PI / 2 + (k / 3) * (Math.PI / 2);
-    P(R - 6 + 6 * Math.cos(a), 6 + 6 * Math.sin(a), Math.cos(a), Math.sin(a));
-  }
-  P(R, height - 14, 1, 0);
-  P(R - 2.5, height - 8, 0.9, 0.45);
-  P(R - 7, height - 2, 0.7, 0.7);
-  P(R - 7, height, 0, 1);
-  P(R - 8.5, height, -1, 0);
-  P(R - 8.5, height - 3, 0, 1);
-  P(0, height - 3, 0, 1);
-  return lathe(prof, 48);
-}
-
-// A block, `diameter` on a side and `height` tall, centred on the origin's vertical.
-function blockTriangles({ diameter, height }) {
-  const h = diameter / 2;
-  const tris = [];
-  const face = (n, corners) => {
-    const v = corners.map((c) => [c, n]);
-    tris.push([v[0], v[1], v[2]], [v[0], v[2], v[3]]);
+    for (const ch of nd.children ?? []) walk(ch, m);
   };
-  face([0, 0, -1], [[-h, -h, 0], [-h, h, 0], [h, h, 0], [h, -h, 0]]);
-  face([0, 0, 1], [[-h, -h, height], [h, -h, height], [h, h, height], [-h, h, height]]);
-  face([1, 0, 0], [[h, -h, 0], [h, h, 0], [h, h, height], [h, -h, height]]);
-  face([-1, 0, 0], [[-h, -h, 0], [-h, -h, height], [-h, h, height], [-h, h, 0]]);
-  face([0, 1, 0], [[-h, h, 0], [-h, h, height], [h, h, height], [h, h, 0]]);
-  face([0, -1, 0], [[-h, -h, 0], [h, -h, 0], [h, -h, height], [-h, -h, height]]);
-  return tris;
+  const ident = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  for (const k of doc.scenes?.[doc.scene ?? 0]?.nodes ?? doc.nodes.map((_, i) => i)) walk(k, ident);
+  const keys = [...groups.keys()];
+  const materials = keys.map((mi) => {
+    const m = doc.materials?.[mi];
+    const pbr = m?.pbrMetallicRoughness ?? {};
+    const cc = m?.extensions?.KHR_materials_clearcoat ?? {};
+    const [r, g, b] = pbr.baseColorFactor ?? [0.7, 0.7, 0.7];
+    return [r, g, b, pbr.metallicFactor ?? 1, pbr.roughnessFactor ?? 1, cc.clearcoatFactor ?? 0, cc.clearcoatRoughnessFactor ?? 0, 0];
+  });
+  return { groups: keys.map((mi, k) => ({ tris: groups.get(mi), material: k })), materials };
+}
+
+// A prop's bounds ([lo, hi], mm, its own frame) from its triangle groups.
+function propBounds(groups) {
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (const g of groups) for (const t of g.tris) for (const [p] of t) for (let k = 0; k < 3; k++) (lo[k] = Math.min(lo[k], p[k])), (hi[k] = Math.max(hi[k], p[k]));
+  return [lo, hi];
 }
 
 // A rigid motion's inverse.
@@ -690,7 +715,11 @@ class Viewer {
     this.kin = null; // Kinematics for the current scene
     this.player = null; // { name, poses, k, from, to, t0, dur, holdUntil, pausedUntil }
     this.hand = null; // { id, plane point, offset } while the tool is held
-    this.jaw = new Map(); // tool id -> its jaw's opening (mm between the pads), where the page has set it
+    this.slideQ = new Map(); // sliding joint name -> its value (mm), where the page has set it
+    this.extraProps = new Map(); // prop id -> its GLB's URL, added with loadProp (kept across scenes)
+    this.propDefs = new Map(); // prop id -> { groups, materials, bounds } for the current scene
+    this.propK = new Map(); // prop id -> how far faded in (0..1)
+    this.propLast = new Map(); // prop id -> its last shown pose (where it fades out)
     this.propAt = new Map(); // prop id -> its world pose ({ r, t }), where the page placed or let go of it
     this.carry = null; // { id, rel: its pose in the tool link's frame } while the tool carries a prop
     this.moveToken = 0;
@@ -789,10 +818,11 @@ class Viewer {
     this._cancelSwap();
     const { base, manifest } = await fetchScene(url);
     const tool = this._toolFor(manifest, this.wanted);
-    const [nodes, triangles, chunk] = await Promise.all([
+    const [nodes, triangles, chunk, props] = await Promise.all([
       fetchChunk(base, manifest.slabs.nodes),
       fetchChunk(base, manifest.slabs.triangles),
       tool ? this._fetchTool(base, manifest.tools[tool]) : null,
+      this._fetchProps(base, manifest),
     ]);
     if (this.dead || token !== this.loadToken) return false;
 
@@ -854,7 +884,7 @@ class Viewer {
     }
     this.tool = tool;
     this._showTool();
-    this._applyJaw();
+    this._applySlides();
     this._applyStudio();
     if (!(this.colorway in manifest.colorways)) this.colorway = manifest.defaultColorway ?? ways[0];
     this.renderer.setMaterialBase(ways.indexOf(this._way()) * perWay);
@@ -868,7 +898,7 @@ class Viewer {
     for (const j of manifest.joints) this.kin.q[j.link] = this.renderer.setAngle(j.link, (j.value ?? 0) * DEG);
     this._reach();
     if (this.fitLock?.auto) this._addFitRef(url, manifest);
-    this._loadProps();
+    this._loadProps(props);
     this._applyExplode();
     this._applyStage();
     // The camera's direction is the viewer's, kept across scenes; where it
@@ -1022,7 +1052,8 @@ class Viewer {
     this.tool = id;
     this._fitKick();
     this._showTool();
-    this._applyJaw();
+    this._applySlides();
+    this._fitSoft();
     this._applyStudio();
     this._reach();
     this._invalidate();
@@ -1032,7 +1063,8 @@ class Viewer {
   _reach() {
     const k = this.kin;
     if (!k?.mount) return;
-    const inst = this.scene.manifest.instances.find((n) => n.tool !== undefined && n.tool === (this.tool ?? null) && n.jaw === undefined);
+    const moving = new Set(this._slides().flatMap((sl) => sl.moves.map((m) => m.instance)));
+    const inst = this.scene.manifest.instances.find((n) => n.tool !== undefined && n.tool === (this.tool ?? null) && !moving.has(n.name.split('#')[0]));
     if (!inst) return void (k.reach = 40);
     // Bounds are in the rest frame; the tool runs out along the mount's -Z (rest +x for these arms).
     const R = k.mount.rotation;
@@ -1050,7 +1082,10 @@ class Viewer {
       if (v !== this.kin.q[k]) this.kin.q[k] = this.renderer.setAngle(k, v);
     });
     if (this.explodeT) this._applyExplode();
-    if (this.carry) this._applyProps();
+    if (this.carry) {
+      this._applyProps();
+      this._fitSoft();
+    }
     this._fitKick();
   }
 
@@ -1075,7 +1110,7 @@ class Viewer {
   setJoint(name, degrees) {
     if (this.dead || !this.scene || !Number.isFinite(degrees)) return undefined;
     const joint = this.scene.manifest.joints.find((j) => j.name === name || j.name.split('_')[0] === name);
-    if (!joint && name === 'jaw') return this.setJaw(degrees);
+    if (!joint && this._slide(name)) return this._setSlide(name, degrees);
     if (!joint) {
       console.warn(`[vcad-viewer] this scene has no joint "${name}"`);
       return undefined;
@@ -1086,7 +1121,10 @@ class Viewer {
     const rad = this.renderer.setAngle(joint.link, degrees * DEG);
     this.kin.q[joint.link] = rad;
     if (this.explodeT) this._applyExplode();
-    if (this.carry) this._applyProps();
+    if (this.carry) {
+      this._applyProps();
+      this._fitSoft();
+    }
     this._fitKick();
     this._invalidate();
     return rad / DEG;
@@ -1097,86 +1135,98 @@ class Viewer {
     if (this.dead || !this.scene) return undefined;
     const joints = {};
     for (const j of this.scene.manifest.joints) joints[j.name.split('_')[0]] = (this.kin.q[j.link] ?? 0) / DEG;
-    const pose = { view: this.view ? [this.view.azimuth, this.view.elevation] : null, joints };
-    const spec = this._jawSpec();
-    if (spec) pose.jaw = this.jaw.get(this.tool) ?? spec.value;
-    return pose;
+    for (const sl of this._slides()) if (this._slideShown(sl)) joints[sl.name] = this.slideQ.get(sl.name) ?? sl.value;
+    return { view: this.view ? [this.view.azimuth, this.view.elevation] : null, joints };
   }
 
-  // ---- the gryp's jaw, carried props, moving the tool
+  // ---- sliding joints, carried props, moving the tool
 
-  // The shown tool's jaw joint (scene.json tools[id].jaw), or null.
-  _jawSpec(tool = this.tool) {
-    return (tool != null && this.scene?.manifest.tools?.[tool]?.jaw) || null;
+  // The scene's sliding joints (scene.json `slides`): each { name, range, value, moves: [{ instance, axis }] }, an
+  // instance (by name) moving `axis` (its link's rest frame, mm per unit of the joint) times (value - the baked value).
+  _slides() {
+    return this.scene?.manifest.slides ?? [];
   }
 
-  /**
-   * Open or close the shown tool's jaws: `mm` between the pads' faces, clamped to the jaw's range. Also
-   * `setJoint('jaw', mm)`. Returns the opening set, or undefined (with a warning) when the tool has no jaw.
-   */
-  setJaw(mm) {
-    if (this.dead || !this.scene || !Number.isFinite(mm)) return undefined;
-    const spec = this._jawSpec();
-    if (!spec) {
-      console.warn(`[vcad-viewer] ${this.tool == null ? 'no tool is mounted' : `the tool "${this.tool}" has no jaw in this scene`}`);
-      return undefined;
-    }
-    const v = Math.min(spec.range[1], Math.max(spec.range[0], mm));
-    this.jaw.set(this.tool, v);
-    this._applyJaw();
+  _slide(name) {
+    return this._slides().find((sl) => sl.name === name) ?? null;
+  }
+
+  // A slide counts while something it moves is shown (a tool's slide while that tool is mounted).
+  _slideShown(sl) {
+    const m = this.scene.manifest;
+    return sl.moves.some((mv) => {
+      const n = m.instances.find((x) => x.name.split('#')[0] === mv.instance);
+      return n && (n.tool === undefined || n.tool === (this.tool ?? null));
+    });
+  }
+
+  _setSlide(name, value) {
+    const sl = this._slide(name);
+    const v = Math.min(sl.range[1], Math.max(sl.range[0], value));
+    this.slideQ.set(name, v);
+    this._applySlides();
     this._fitKick();
     this._invalidate();
     return v;
   }
 
-  // A jaw instance's own-frame offset: each side moves half the change in opening, outward along the jaw's axis.
-  _jawOffset(n) {
-    const spec = n.jaw ? this._jawSpec(n.tool) : null;
-    if (!spec) return null;
-    const d = (n.jaw * ((this.jaw.get(n.tool) ?? spec.value) - spec.value)) / 2;
-    return d ? { r: IDENT.r, t: scale(spec.axis, d) } : null;
+  // Instance `i`'s own-frame offset from the sliding joints, or null.
+  _slideOffset(i) {
+    const name = this.scene.manifest.instances[i].name.split('#')[0];
+    let t = null;
+    for (const sl of this._slides()) {
+      const d = (this.slideQ.get(sl.name) ?? sl.value) - sl.value;
+      if (!d) continue;
+      for (const mv of sl.moves) if (mv.instance === name) t = add(t ?? [0, 0, 0], scale(mv.axis, d));
+    }
+    return t ? { r: IDENT.r, t } : null;
   }
 
-  _applyJaw() {
-    if (!this.renderer || !this.scene) return;
+  _applySlides() {
+    if (!this.renderer || !this.scene || !this._slides().length) return;
+    const names = new Set(this._slides().flatMap((sl) => sl.moves.map((mv) => mv.instance)));
     this.scene.manifest.instances.forEach((n, i) => {
-      if (!n.jaw || this.swapping?.touched.has(i)) return;
-      const off = this._jawOffset(n);
+      if (!names.has(n.name.split('#')[0]) || this.swapping?.touched.has(i)) return;
+      const off = this._slideOffset(i);
       if (off) this._offsets.set(i, off);
       else this._offsets.delete(i);
       this.renderer.setInstanceOffset(i, off ? rows12(off) : []);
     });
   }
 
-  // The shown tool's grip point in the tool link's rest frame: between the jaws' pads, or the grab point.
+  // The shown tool's centre point in the tool link's rest frame: the scene's `tools[id].tcp`, else the grab point.
   _gripRest() {
-    const spec = this._jawSpec();
-    if (spec?.grip) return spec.grip;
+    const tcp = this.tool != null && this.scene.manifest.tools?.[this.tool]?.tcp;
+    if (tcp) return tcp;
     const M = this.kin.mount;
     const R = M.rotation;
     return add(M.origin, scale([-R[0][2], -R[1][2], -R[2][2]], this.kin.reach));
   }
 
-  // World grip point, tool axis (out of the flange) and jaw axis (the r jaw's way out) for angles `q`.
+  // World grip point and tool axis (out of the flange) for angles `q`, and the link's transform.
   _toolFrame(q = this.kin.q) {
     const T = this.kin.fk(q)[this.kin.mount.link];
-    const M = this.kin.mount;
-    const R = M.rotation;
+    const R = this.kin.mount.rotation;
     const out = [-R[0][2], -R[1][2], -R[2][2]];
-    const jawAxis = this._jawSpec()?.axis ?? [R[0][0], R[1][0], R[2][0]];
-    return { p: apply(T, this._gripRest()), a: norm(mulVec(T.r, out)), j: norm(mulVec(T.r, jawAxis)), T };
+    return { p: apply(T, this._gripRest()), a: norm(mulVec(T.r, out)), T };
   }
 
   /**
-   * Where the tool is now, world mm: `position` the grip point (between the gryp's pads; the grab point for a tool
-   * without jaws), `axis` the tool's axis out of the flange, `jawAxis` the direction the jaws open along, `jaw` the
-   * opening (mm) when the tool has jaws.
+   * Where the tool is now, world mm: `position` the tool centre point (the scene's `tools[id].tcp`, between the
+   * gryp's pads; the grab point for a tool without one), `axis` the tool's axis out of the flange, and `slides`:
+   * for each sliding joint of the shown tool, the world direction its first moving part goes as the value rises.
    */
   toolPose() {
     if (this.dead || !this.scene || !this.kin?.mount) return null;
     const f = this._toolFrame();
-    const spec = this._jawSpec();
-    return { position: f.p, axis: f.a, jawAxis: f.j, jaw: spec ? (this.jaw.get(this.tool) ?? spec.value) : null };
+    const slides = {};
+    for (const sl of this._slides()) {
+      if (!this._slideShown(sl)) continue;
+      const n = this.scene.manifest.instances.find((x) => x.name.split('#')[0] === sl.moves[0].instance);
+      const L = n.link == null ? IDENT : this.kin.fk()[n.link];
+      slides[sl.name] = norm(mulVec(L.r, sl.moves[0].axis));
+    }
+    return { position: f.p, axis: f.a, slides };
   }
 
   // Angles that put the grip point at `target` with the tool's axis along `axis`, from `q0`: the drag's damped
@@ -1287,13 +1337,14 @@ class Viewer {
   }
 
   /**
-   * Stand prop `id` (one of the scale references: 'mug', 'can', 'block') on the floor at `at` [x, y] mm, turned
+   * Stand prop `id` (one of the scene's props; 'mug' is built in) on the floor at `at` [x, y] mm, turned
    * `yaw` degrees about its vertical axis (0: a mug's handle along +x), or `null` to take it away (a scale
-   * reference set with setScaleRef shows again where it stood). Raster tier only. A carried prop is let go first.
+   * reference set with setScaleRef shows again where it stood). It fades in and out. Raster tier only. A carried
+   * prop is let go first.
    */
   placeProp(id, place) {
     if (this.dead || !this.scene) return;
-    if (!(id in SCALE_REFS)) return console.warn(`[vcad-viewer] no prop "${id}" (have: ${Object.keys(SCALE_REFS).join(', ')})`);
+    if (!this.propDefs.has(id)) return console.warn(`[vcad-viewer] no prop "${id}" (have: ${[...this.propDefs.keys()].join(', ')})`);
     if (this.carry?.id === id) this.carry = null;
     if (place == null) this.propAt.delete(id);
     else {
@@ -1302,6 +1353,7 @@ class Viewer {
       const [c, s] = [Math.cos(a), Math.sin(a)];
       this.propAt.set(id, { r: [c, -s, 0, s, c, 0, 0, 0, 1], t: [x, y, place.z ?? 0] });
     }
+    this._fitSoft();
     this._applyProps();
     this._fitKick();
     this._invalidate();
@@ -1312,7 +1364,7 @@ class Viewer {
    * `carried`, `shown`. Null for an unknown prop.
    */
   propPose(id) {
-    if (this.dead || !this.scene || !(id in SCALE_REFS)) return null;
+    if (this.dead || !this.scene || !this.propDefs.has(id)) return null;
     const { pose, shown } = this._propPose(id);
     return { position: pose.t.slice(), rotation: pose.r.slice(), carried: this.carry?.id === id, shown };
   }
@@ -1323,11 +1375,12 @@ class Viewer {
    */
   grabProp(id) {
     if (this.dead || !this.scene || !this.kin?.mount) return false;
-    if (!(id in SCALE_REFS)) return void console.warn(`[vcad-viewer] no prop "${id}"`) ?? false;
+    if (!this.propDefs.has(id)) return void console.warn(`[vcad-viewer] no prop "${id}"`) ?? false;
     const { pose, shown } = this._propPose(id);
     if (!shown) return void console.warn(`[vcad-viewer] grabProp: "${id}" is not shown (placeProp or setScaleRef it first)`) ?? false;
     if (this.carry && this.carry.id !== id) this._dropCarry();
     this.carry = { id, rel: after(invert(this.kin.fk()[this.kin.mount.link]), pose) };
+    this._fitSoft();
     return true;
   }
 
@@ -1434,13 +1487,15 @@ class Viewer {
   }
 
   /**
-   * One everyday object beside the base for scale (raster tier): `'mug'` (a plain mug, Ø82 x 95 mm), or `null`.
+   * One everyday object beside the base for scale (raster tier): a prop's id (`'mug'`, a plain mug, Ø82 x 95 mm,
+   * is built in), or `null`. It fades in and out.
    * `opts.at`: [x, y] mm on the floor from the base's axis (beside its foot by default).
    */
   setScaleRef(id, opts = {}) {
     if (this.dead || !this.scene) return;
-    if (id != null && !(id in SCALE_REFS)) return console.warn(`[vcad-viewer] no scale reference "${id}" (have: ${Object.keys(SCALE_REFS).join(', ')})`);
+    if (id != null && !this.propDefs.has(id)) return console.warn(`[vcad-viewer] no prop "${id}" (have: ${[...this.propDefs.keys()].join(', ')})`);
     this.scaleRef = id == null ? null : { id, opts: opts ?? {} };
+    this._fitSoft();
     this._applyStage();
     this._fitKick();
     this._invalidate();
@@ -1505,28 +1560,100 @@ class Viewer {
     this._applyProps();
   }
 
-  // Every prop's pose to the wasm: carried, placed or the scale reference.
+  // Every prop's pose to the wasm: carried, placed or the scale reference, fading in when it comes and out
+  // (where it last stood) when it goes.
   _applyProps() {
     const R = this.renderer;
     if (!R || !this.scene || !this.kin) return;
     (this.props ?? []).forEach((id, k) => {
       const { pose, shown } = this._propPose(id);
-      R.setPropPose(k, new Float32Array(rows12(pose)), shown);
+      const was = this.propK.get(id) ?? 0;
+      const fading = this._fades.has('prop:' + id);
+      if (shown) this.propLast.set(id, pose);
+      if (shown !== (this._propWant?.get(id) ?? false)) {
+        (this._propWant ??= new Map()).set(id, shown);
+        this._fade('prop:' + id, was, shown ? 1 : 0, PROP_FADE_MS, (v) => this.propK.set(id, v));
+        return; // the fade's first tick has drawn it
+      }
+      const kk = this.propK.get(id) ?? 0;
+      const at = shown ? pose : (this.propLast.get(id) ?? pose);
+      R.setPropPose(k, new Float32Array(rows12(at)), kk > 0 || (shown && fading));
       // Out of the way of the exploded view: gone by a third of the way open.
-      R.setPropOpacity?.(k, this._propOpacity());
+      R.setPropOpacity?.(k, this._propOpacity() * kk);
     });
   }
 
-  // The scale references' triangles, after the scene's (the raster tier drops props when a scene loads).
-  _loadProps() {
+  // The props' meshes for a scene: its `props` (GLBs beside it, or built in), the mug when it names none, and any
+  // added with loadProp. -> Map(id -> { groups, materials, bounds }); one that fails to load is warned and left out.
+  async _fetchProps(base, manifest) {
+    const want = new Map(Object.entries(manifest.props ?? { mug: { builtin: 'mug' } }));
+    for (const [id, url] of this.extraProps) want.set(id, { url, absolute: true });
+    const out = new Map();
+    await Promise.all([...want].map(async ([id, spec]) => {
+      // A bare string: a built-in prop's name, else a URL beside the scene.
+      if (typeof spec === 'string') spec = spec in BUILTIN_PROPS ? { builtin: spec } : { url: spec };
+      try {
+        if (spec.builtin) {
+          const b = BUILTIN_PROPS[spec.builtin];
+          if (!b) throw new Error(`no built-in prop "${spec.builtin}"`);
+          const groups = [{ tris: mugTriangles(b), material: 0 }];
+          out.set(id, { groups, materials: [b.material], bounds: propBounds(groups) });
+          return;
+        }
+        const url = spec.absolute ? new URL(spec.url, location.href) : new URL(spec.url, base);
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+        const glb = readGlb(await res.arrayBuffer());
+        out.set(id, { ...glb, bounds: propBounds(glb.groups) });
+      } catch (e) {
+        this._warn(new Error(`prop "${id}": ${e.message ?? e}`));
+      }
+    }));
+    // In the order the scene lists them, so a prop keeps its slot.
+    return new Map([...want.keys()].filter((id) => out.has(id)).map((id) => [id, out.get(id)]));
+  }
+
+  // The props' triangles, after the scene's (the raster tier drops props when a scene loads).
+  _loadProps(defs) {
+    this.propDefs = defs;
     const n = this.scene.manifest.instances.length;
-    const ids = Object.keys(SCALE_REFS);
-    const parts = ids.map((id, k) => propRecords(PROP_SHAPES[SCALE_REFS[id].shape](SCALE_REFS[id]), n + k, k));
+    const ids = [...defs.keys()];
+    const parts = [];
+    const mats = [];
+    ids.forEach((id, k) => {
+      const d = defs.get(id);
+      for (const g of d.groups) parts.push(propRecords(g.tris, n + k, mats.length + g.material));
+      mats.push(...d.materials);
+    });
     const bytes = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
     let at = 0;
     for (const p of parts) bytes.set(p, at), (at += p.length);
-    const mats = new Float32Array(ids.flatMap((id) => SCALE_REFS[id].material));
-    this.props = this.renderer.setProps(bytes, mats, ids.length) ? ids : [];
+    const ok = ids.length > 0 && this.renderer.setProps(bytes, new Float32Array(mats.flat()), ids.length);
+    if (ids.length && !ok) this._warn(new Error(`props: ${bytes.length / TRI_BYTES} triangles in ${mats.length} materials do not fit the room kept for them`));
+    this.props = ok ? ids : [];
+    this._propWant = null;
+    this.propK = new Map();
+    if (this.carry && !ok) this.carry = null;
+  }
+
+  /**
+   * Add (or replace) prop `id` from a GLB at `url` (glTF's Y-up metres, its foot's centre at the origin), for this
+   * scene and the ones loaded after. Resolves true once it can be placed, false (with a warning) if it would not load.
+   */
+  async loadProp(id, url) {
+    if (this.dead || !this.scene) return false;
+    this.extraProps.set(id, url);
+    const scene = this.scene;
+    const defs = await this._fetchProps(scene.base, scene.manifest);
+    if (this.dead || this.scene !== scene) return false;
+    if (!defs.has(id)) {
+      this.extraProps.delete(id);
+      return false;
+    }
+    this._loadProps(defs);
+    this._applyProps();
+    this._invalidate();
+    return true;
   }
 
   // Points the 'product' fit keeps in frame besides the arm: a shown scale reference, and the reach shell
@@ -1541,9 +1668,8 @@ class Viewer {
       for (const id of this.props ?? []) {
         const { pose, shown } = this._propPose(id);
         if (!shown) continue;
-        const ref = SCALE_REFS[id];
-        const r = ref.diameter / 2 + (ref.shape === 'mug' ? 30 : 0); // the handle
-        for (let c = 0; c < 8; c++) pts.push(apply(pose, [c & 1 ? r : -r, c & 2 ? r : -r, c & 4 ? ref.height : 0]));
+        const [lo, hi] = this.propDefs.get(id).bounds;
+        for (let c = 0; c < 8; c++) pts.push(apply(pose, [c & 1 ? hi[0] : lo[0], c & 2 ? hi[1] : lo[1], c & 4 ? hi[2] : lo[2]]));
       }
     }
     const rs = this.reachState;
@@ -1797,12 +1923,13 @@ class Viewer {
     const to = id === null ? [] : this._toolInstances(id);
     const bare = this._toolInstances(null);
     this.swapping = { token, touched: new Set([...from, ...to]) };
+    this._fitSoft();
     const place = (insts, twist, back, opacity) => {
       const m = aboutAxis(dir, o, twist);
       const swap = { r: m.r, t: add(m.t, scale(dir, back)) };
       for (const i of insts) {
-        const jaw = this._jawOffset(scene.manifest.instances[i]);
-        const off = jaw ? after(swap, jaw) : swap;
+        const slide = this._slideOffset(i);
+        const off = slide ? after(swap, slide) : swap;
         this._offsets.set(i, off);
         this.renderer.setInstanceOffset(i, rows12(off));
         this.renderer.setInstanceOpacity(i, opacity);
@@ -1863,7 +1990,7 @@ class Viewer {
       this.renderer.setInstanceOpacity(i, 1);
     }
     this._showTool();
-    this._applyJaw();
+    this._applySlides();
     this._fitKick();
     this._invalidate();
   }
@@ -2216,6 +2343,13 @@ class Viewer {
     return goal;
   }
 
+  // Reframe softly for the next `ms` (and until settled): content changed rather than a hand moving the arm.
+  _fitSoft(ms = 300) {
+    this._fitSoftOn = true;
+    this._fitSoftUntil = Math.max(this._fitSoftUntil ?? 0, performance.now() + ms);
+    this._fitKick();
+  }
+
   // Another eased framing step next frame (the 'product' fit), while the framing is still on its way.
   _fitKick() {
     if (this.fit !== 'product' || this._fitRaf || this.dead) return;
@@ -2266,8 +2400,26 @@ class Viewer {
       let cur = this._fitCur;
       const snap = this._fitSnap;
       this._fitSnap = false;
-      if (!cur || snap) cur = goal;
-      else {
+      if (!cur || snap) (cur = goal), (this._fitVel = null);
+      else if (this._fitSoftOn && !this.hand && !this.pointer) {
+        // Critically damped: x'' = w^2 (goal - x) - 2 w x', stepped in short sub-steps.
+        const w = FIT_SOFT_RATE;
+        let v = this._fitVel ?? { t: [0, 0, 0], d: 0 };
+        let x = { t: cur.target, d: cur.d };
+        for (let left = Math.min(100, now - this._fitT) / 1000; left > 0; left -= 0.008) {
+          const h = Math.min(0.008, left);
+          const at = sub(scale(sub(goal.target, x.t), w * w), scale(v.t, 2 * w));
+          const ad = w * w * (goal.d - x.d) - 2 * w * v.d;
+          v = { t: add(v.t, scale(at, h)), d: v.d + ad * h };
+          x = { t: add(x.t, scale(v.t, h)), d: x.d + v.d * h };
+        }
+        this._fitVel = v;
+        cur = { target: x.t, d: x.d };
+        const off = Math.abs(goal.d - cur.d) + Math.hypot(...sub(goal.target, cur.target));
+        if (off < 0.2 && Math.abs(v.d) + Math.hypot(...v.t) < 1 && now > this._fitSoftUntil) this._fitSoftOn = false;
+      } else {
+        this._fitVel = null;
+        this._fitSoftOn = false;
         const dt = Math.min(100, now - this._fitT);
         const a = 1 - Math.exp(-dt / (goal.d > cur.d ? FIT_EASE_OUT_MS : FIT_EASE_IN_MS));
         cur = { target: add(cur.target, scale(sub(goal.target, cur.target), a)), d: cur.d + (goal.d - cur.d) * a };
@@ -2276,7 +2428,7 @@ class Viewer {
       this._fitCur = cur;
       ({ target, d } = cur);
       const off = Math.abs(goal.d - cur.d) + Math.hypot(...sub(goal.target, cur.target));
-      if (off > 0.2) this._fitKick();
+      if (off > 0.2 || this._fitSoftOn) this._fitKick();
     }
     const [tx, ty, tz] = target;
     this._camD = d;
@@ -2733,12 +2885,12 @@ export async function createViewer(canvas, opts = {}) {
     partScreen: (name) => v.partScreen(name),
     partDepth: (name) => v.partDepth(name),
     swapTool: (id, opts) => v.swapTool(id, opts),
-    setJaw: (mm) => v.setJaw(mm),
     toolPose: () => v.toolPose(),
     solveTool: (position, opts) => v.solveTool(position, opts),
     moveTool: (position, opts) => v.moveTool(position, opts),
     placeProp: (id, place) => v.placeProp(id, place),
     propPose: (id) => v.propPose(id),
+    loadProp: (id, url) => v.loadProp(id, url),
     grabProp: (id) => v.grabProp(id),
     releaseProp: () => v.releaseProp(),
     stop: () => v.stop(),

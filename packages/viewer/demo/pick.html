@@ -58,14 +58,14 @@
     return p;
   };
 
-  // Joints (and the jaw) eased from where they are to `to`, by the page, as the shop's chapters tween.
+  // Joints (the jaw, a sliding joint in mm, among them) eased from where they are to `to`, by the page, as the shop's chapters tween.
   async function tween(to, ms) {
     const from = v.getPose();
     const t0 = performance.now();
     for (;;) {
       const k = ease((performance.now() - t0) / ms);
       for (const [name, deg] of Object.entries(to)) {
-        const a = name === 'jaw' ? from.jaw : from.joints[name];
+        const a = from.joints[name];
         v.setJoint(name, a + (deg - a) * k);
       }
       if (v.propPose(prop).carried) watch();
@@ -110,7 +110,7 @@
     up = { worst: 0 };
     v.releaseProp();
     step('home');
-    await tween({ ...home.joints, jaw: home.jaw }, 900);
+    await tween(home.joints, 900);
 
     // Where the gryp comes down over the mug; turn the mug so its handle is clear of the jaws.
     const above = [AT[0], AT[1], GRIP_Z + 90];
@@ -119,8 +119,8 @@
     if (s.error > 1 || s.tilt > 0.5) throw new Error('the mug is out of reach: try ?r= or ?tilt=');
     step('approach');
     await tween({ ...s.joints, J7: home.joints.J7 + 90 }, 1400);
-    const j = v.toolPose().jawAxis;
-    const yaw = (Math.atan2(j[1], j[0]) * 180) / Math.PI + 90;
+    const j = v.toolPose().slides.jaw;
+    const yaw = (Math.atan2(j[1], j[0]) * 180) / Math.PI - 90; // the handle across the jaws, pointing out
     v.placeProp(prop, { at: AT, yaw });
     log('prop placed', { at: AT, yaw: +yaw.toFixed(1) });
 
@@ -169,7 +169,7 @@
     const left = v.propPose(prop);
     log('left behind', { mug: r2(left.position), moved_mm: Math.hypot(...left.position.map((x, i) => x - a2.position[i])) });
     step('home');
-    await tween({ ...home.joints, jaw: home.jaw }, 1400);
+    await tween(home.joints, 1400);
     step('done');
     window.__pick.done = true;
   }
