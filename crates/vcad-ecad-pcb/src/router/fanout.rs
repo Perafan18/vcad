@@ -284,10 +284,15 @@ pub fn plan(pcb: &Pcb, spec: &FanoutSpec) -> FanoutPlan {
         net: net.to_string(),
         source: Some(CopperSource::Manual),
     };
-    let has_via = |p: Vec2, net: &str| {
-        pcb.vias
-            .iter()
-            .any(|v| v.net == net && (v.position.x - p.x).hypot(v.position.y - p.y) < 0.05)
+    // a ball already has its via only if a same-net via there reaches the
+    // ball's own layer: a decap via dropped from the far side onto the same
+    // spot does not connect the ball
+    let has_via = |p: Vec2, net: &str, ball: PcbLayer| {
+        pcb.vias.iter().any(|v| {
+            v.net == net
+                && (v.position.x - p.x).hypot(v.position.y - p.y) < 0.05
+                && ball.spanned_by(v.start_layer, v.end_layer)
+        })
     };
 
     // ---- 1. ball vias -----------------------------------------------------
@@ -339,7 +344,7 @@ pub fn plan(pcb: &Pcb, spec: &FanoutSpec) -> FanoutPlan {
                 }
                 _ => out.signal += 1,
             }
-            if has_via(at, net) {
+            if has_via(at, net, top) {
                 out.existing += 1;
             } else {
                 out.vias.push(v);
@@ -884,6 +889,24 @@ mod tests {
         s.signal_layer = None;
         let p = plan(&pcb, &s);
         assert_eq!((p.signal, p.signal_left, p.vias.len()), (0, 1, 0));
+    }
+
+    #[test]
+    fn far_side_via_does_not_count_as_ball_via() {
+        let mut pcb = board(vec![ball("A1", 0.0, 0.0, "GND")]);
+        pcb.vias.push(Via {
+            position: Vec2::new(0.0, 0.0),
+            diameter: 0.25,
+            drill: 0.1,
+            start_layer: PcbLayer::BCu,
+            end_layer: PcbLayer::In2Cu,
+            net: "GND".into(),
+            via_type: None,
+            source: Some(CopperSource::Manual),
+        });
+        let p = plan(&pcb, &spec());
+        assert_eq!((p.existing, p.vias.len()), (0, 1));
+        assert_eq!(p.vias[0].start_layer, PcbLayer::FCu);
     }
 
     #[test]
