@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-18-viewer-stage-features",
+  "version": "0.11.0",
+  "date": "2026-12-18",
+  "category": "feat",
+  "title": "Viewer: bench, scale mug, reach shell, explode, tool swap",
+  "summary": "Opt-in stage features for the web viewer: a shadow-catching bench, a mug for scale, a reach hemisphere, one true scale across arms, a scroll-driven exploded view with labels, and an animated tool swap.",
+  "features": ["rendering", "webgpu", "viewer"],
+  "mcpTools": []
+}

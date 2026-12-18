@@ -8,6 +8,11 @@
   body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: #f3f2ef; color: #1b1b1c; }
   main { max-width: 960px; margin: 0 auto; padding: 16px; }
   canvas { display: block; width: 100%; aspect-ratio: 6 / 5; background: #dcdcdc; border-radius: 6px; }
+  .stage { position: relative; }
+  .labels { position: absolute; inset: 0; pointer-events: none; }
+  .labels span { position: absolute; transform: translate(-50%, -140%); font: 600 11px/1 system-ui, sans-serif;
+    padding: 3px 6px; border-radius: 4px; background: rgba(255, 255, 255, 0.85); color: #111; white-space: nowrap; }
+  .labels span::after { content: ''; position: absolute; left: 50%; top: 100%; width: 1px; height: 10px; background: currentColor; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
   .row b { min-width: 72px; font-weight: 600; }
   button { font: inherit; padding: 4px 10px; }
@@ -17,7 +22,7 @@
 </head>
 <body>
 <main>
-  <canvas id="stage"></canvas>
+  <div class="stage"><canvas id="stage"></canvas><div class="labels" id="labels"></div></div>
   <div class="row"><b>scene</b>
     <button data-scene="pro">Lymb Pro</button><button data-scene="mini">Lymb Mini</button></div>
   <div class="row"><b>colourway</b>
@@ -32,6 +37,21 @@
     <select id="finishMat"><option selected>drum</option><option>skin</option><option>joint</option><option>puck</option></select>
     <input id="finish" type="range" min="-2" max="2" step="0.05" value="0"><span id="finishValue"></span>
     <small>turned &lt; 0 &lt; grain, shown colourway</small></div>
+  <div class="row"><b>studio</b>
+    <button data-studio="dark">dark</button><button data-studio="light">light</button><button data-studio="">scene's</button>
+    <button data-fit="product">fit product</button><button data-fit="scene">fit scene</button></div>
+  <div class="row"><b>stage</b>
+    <label><input type="checkbox" id="bench"> bench</label>
+    <label><input type="checkbox" id="mug"> mug for scale</label>
+    <label><input type="checkbox" id="reach"> reach</label>
+    <input id="reachMm" type="number" value="734" step="1" style="width: 5em"> mm <small>(design figure)</small>
+    <label><input type="checkbox" id="truescale"> true scale (mini + pro)</label></div>
+  <div class="row"><b>explode</b>
+    <input id="explode" type="range" min="0" max="1" step="0.01" value="0"><span id="explodeValue">0.00</span>
+    <label><input type="checkbox" id="labelsOn" checked> labels</label></div>
+  <div class="row"><b>swap tool</b>
+    <button data-swap="knub">knub</button><button data-swap="gryp">gryp</button><button data-swap="">none</button>
+    <input id="swapMs" type="number" value="1400" step="100" style="width: 5em"> ms</div>
   <div class="row"><b>view</b>
     <button data-view="-35,20">default</button><button data-view="60,35">60°, 35°</button>
     <button id="destroy">destroy</button></div>
@@ -103,6 +123,50 @@
     on('[data-colorway]', () => syncFinish());
     viewer.ready?.then?.(syncFinish);
     setTimeout(syncFinish, 1500);
+    // studio + fit
+    on('[data-studio]', (b) => viewer.setStudio(b.dataset.studio || null));
+    on('[data-fit]', (b) => viewer.setFit(b.dataset.fit));
+    // stage extras
+    const reachMm = document.getElementById('reachMm');
+    const reachBox = document.getElementById('reach');
+    document.getElementById('bench').addEventListener('change', (e) => viewer.setBench(e.target.checked));
+    document.getElementById('mug').addEventListener('change', (e) => viewer.setScaleRef(e.target.checked ? 'mug' : null));
+    const applyReach = () => viewer.setReach(reachBox.checked ? Number(reachMm.value) : null);
+    reachBox.addEventListener('change', applyReach);
+    reachMm.addEventListener('change', applyReach);
+    document.getElementById('truescale').addEventListener('change', (e) => {
+      viewer.setFitScale(e.target.checked ? 'auto' : null, [sceneUrl('mini'), sceneUrl('pro')]);
+      say(`setFitScale(${e.target.checked ? "'auto'" : 'null'})`);
+    });
+    // explode + part labels placed from partScreen
+    const explode = document.getElementById('explode');
+    const labels = document.getElementById('labels');
+    const labelsOn = document.getElementById('labelsOn');
+    explode.addEventListener('input', () => {
+      viewer.setExplode(Number(explode.value));
+      document.getElementById('explodeValue').textContent = Number(explode.value).toFixed(2);
+    });
+    const tags = new Map();
+    const place = () => {
+      const want = labelsOn.checked && Number(explode.value) > 0;
+      const parts = want ? viewer.getParts() : [];
+      for (const [name, el] of tags) if (!parts.some((p) => p.name === name)) { el.remove(); tags.delete(name); }
+      for (const p of parts) {
+        let el = tags.get(p.name);
+        if (!el) { el = document.createElement('span'); labels.append(el); tags.set(p.name, el); }
+        el.textContent = p.model ? `${p.name} ${p.model}` : p.name;
+        const at = viewer.partScreen(p.name);
+        el.style.display = at ? '' : 'none';
+        if (at) { el.style.left = `${at[0]}px`; el.style.top = `${at[1]}px`; el.style.opacity = Math.min(1, Number(explode.value) * 3); }
+      }
+      requestAnimationFrame(place);
+    };
+    place();
+    on('[data-swap]', async (b) => {
+      const t = performance.now();
+      const ok = await viewer.swapTool(b.dataset.swap || null, { ms: Number(document.getElementById('swapMs').value) });
+      say(`swapTool(${b.dataset.swap || 'null'}) -> ${ok} in ${(performance.now() - t).toFixed(0)} ms`);
+    });
     // ?play: the stage's own motion loop; grab the tool to take over, let go and it resumes
     if (params.has('play')) viewer.play(params.get('play') || 'showcase');
     viewer.on('grab', () => say('grab'));

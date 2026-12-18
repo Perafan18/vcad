@@ -143,6 +143,12 @@ pub struct Instance {
     pub hi: [f32; 3],
     /// A hidden instance keeps its slot but can never be hit.
     pub visible: bool,
+    /// A motion in its own (rest) frame, applied before its link's pose:
+    /// how a tool twists and backs off its mount. Identity by default.
+    pub offset: Rigid,
+    /// How much of it is drawn, 0..1 (the raster tier dithers it; the
+    /// tracer shows it from 0.5). 1 by default.
+    pub opacity: f32,
 }
 
 /// A posed scene: links, the instances riding on them, and the joint angles.
@@ -150,6 +156,9 @@ pub struct Instance {
 pub struct Rig {
     links: Vec<Link>,
     angles: Vec<f64>,
+    /// Per link, a world translation that rides down the chain to its
+    /// children (the exploded view). Zero by default.
+    slides: Vec<[f64; 3]>,
     instances: Vec<Instance>,
     material_base: u32,
 }
@@ -185,6 +194,7 @@ impl Rig {
             });
         }
         out.angles = vec![0.0; out.links.len()];
+        out.slides = vec![[0.0; 3]; out.links.len()];
         for (i, v) in instances
             .as_chunks::<INSTANCE_FLOATS>()
             .0
@@ -201,6 +211,8 @@ impl Rig {
                 lo: [v[2], v[3], v[4]],
                 hi: [v[5], v[6], v[7]],
                 visible: v[8] != 0.0,
+                offset: Rigid::IDENTITY,
+                opacity: 1.0,
             });
         }
         Ok(out)
@@ -239,6 +251,40 @@ impl Rig {
         self.instances.iter().map(|i| i.visible).collect()
     }
 
+    /// Each instance's opacity (see [`Instance::opacity`]), in instance order.
+    pub fn instance_opacity(&self) -> Vec<f32> {
+        self.instances.iter().map(|i| i.opacity).collect()
+    }
+
+    /// Slide link `i` (and so everything riding on it) by `t` in the world.
+    pub fn set_slide(&mut self, i: usize, t: [f64; 3]) {
+        if let Some(s) = self.slides.get_mut(i) {
+            *s = if t.iter().all(|v| v.is_finite()) {
+                t
+            } else {
+                [0.0; 3]
+            };
+        }
+    }
+
+    /// Set instance `i`'s own-frame offset (see [`Instance::offset`]).
+    pub fn set_offset(&mut self, i: usize, offset: Rigid) {
+        if let Some(inst) = self.instances.get_mut(i) {
+            inst.offset = offset;
+        }
+    }
+
+    /// Set instance `i`'s opacity, clamped to 0..1.
+    pub fn set_opacity(&mut self, i: usize, opacity: f32) {
+        if let Some(inst) = self.instances.get_mut(i) {
+            inst.opacity = if opacity.is_finite() {
+                opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+        }
+    }
+
     /// The colourway's material offset (see [`Rig::set_material_base`]).
     pub fn material_base(&self) -> u32 {
         self.material_base
@@ -261,13 +307,17 @@ impl Rig {
     /// its link about its rest-pose axis, and the turn rides on the parent.
     pub fn fk(&self) -> Vec<Rigid> {
         let mut out: Vec<Rigid> = Vec::with_capacity(self.links.len());
-        for (l, &q) in self.links.iter().zip(&self.angles) {
+        for ((l, &q), s) in self.links.iter().zip(&self.angles).zip(&self.slides) {
             let local = Rigid::about_axis(l.axis, l.origin, q);
-            out.push(if l.parent == WORLD {
+            let mut pose = if l.parent == WORLD {
                 local
             } else {
                 out[l.parent as usize].after(&local)
-            });
+            };
+            for (t, d) in pose.t.iter_mut().zip(s) {
+                *t += d;
+            }
+            out.push(pose);
         }
         out
     }
@@ -279,9 +329,9 @@ impl Rig {
             .iter()
             .map(|inst| {
                 if inst.link == WORLD {
-                    Rigid::IDENTITY
+                    inst.offset
                 } else {
-                    poses[inst.link as usize]
+                    poses[inst.link as usize].after(&inst.offset)
                 }
             })
             .collect()
@@ -290,20 +340,16 @@ impl Rig {
     /// The instance records for the current pose: nodes `0 ..= 2n`, ready for
     /// a partial write at offset 0 of the node slab.
     pub fn records(&self) -> Vec<u8> {
-        let poses = self.fk();
+        let poses = self.instance_poses();
         let n = self.instances.len();
         let mut nodes = vec![Node::default(); 1 + 2 * n];
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
         for (i, inst) in self.instances.iter().enumerate() {
-            let to_world = if inst.link == WORLD {
-                Rigid::IDENTITY
-            } else {
-                poses[inst.link as usize]
-            };
+            let to_world = poses[i];
             let rec = &mut nodes[1 + 2 * i];
             rec.left_or_first = inst.blas_root;
-            if inst.visible {
+            if inst.visible && inst.opacity >= 0.5 {
                 let (a, b) = world_aabb(inst.lo, inst.hi, &to_world);
                 for k in 0..3 {
                     lo[k] = lo[k].min(a[k]);
@@ -448,6 +494,54 @@ mod tests {
         let bytes = rig.records();
         let nodes: &[Node] = bytemuck::cast_slice(&bytes);
         assert_eq!(nodes[0].right_or_count, 14);
+    }
+
+    #[test]
+    fn a_slide_rides_down_the_chain() {
+        let mut rig = two_link();
+        rig.set_angle(0, std::f64::consts::FRAC_PI_2);
+        rig.set_slide(0, [0.0, 0.0, 7.0]);
+        rig.set_slide(1, [1.0, 0.0, 0.0]);
+        let fk = rig.fk();
+        let p = fk[1].apply([10.0, 0.0, 5.0]);
+        assert!(
+            (p[0] - 1.0).abs() < 1e-9 && (p[1] - 10.0).abs() < 1e-9 && (p[2] - 12.0).abs() < 1e-9
+        );
+        // Back to zero is the pose it was.
+        rig.set_slide(0, [0.0; 3]);
+        rig.set_slide(1, [0.0; 3]);
+        let p = rig.fk()[1].apply([10.0, 0.0, 5.0]);
+        assert!(p[0].abs() < 1e-9 && (p[2] - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_offset_moves_the_instance_in_its_own_frame() {
+        let mut rig = two_link();
+        rig.set_angle(0, std::f64::consts::FRAC_PI_2);
+        let mut off = Rigid::IDENTITY;
+        off.t = [3.0, 0.0, 0.0];
+        rig.set_offset(1, off);
+        let poses = rig.instance_poses();
+        // +x in the rest frame is +y once the parent turned a quarter about z.
+        let p = poses[1].apply([0.0, 0.0, 0.0]);
+        assert!(p[0].abs() < 1e-9 && (p[1] - 3.0).abs() < 1e-9);
+        // The records carry the same pose (their inverse rows).
+        let nodes: Vec<Node> = bytemuck::cast_slice::<u8, Node>(&rig.records()).to_vec();
+        let m = nodes[2 + 2];
+        let inv = poses[1].inverse();
+        assert!((m.aabb_max[3] - inv.t[1] as f32).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_faded_instance_leaves_the_trace_below_half() {
+        let mut rig = two_link();
+        rig.set_opacity(2, 0.4);
+        let nodes: Vec<Node> = bytemuck::cast_slice::<u8, Node>(&rig.records()).to_vec();
+        assert!(nodes[1 + 2 * 2].aabb_min[0] > nodes[1 + 2 * 2].aabb_max[0]);
+        rig.set_opacity(2, 0.6);
+        let nodes: Vec<Node> = bytemuck::cast_slice::<u8, Node>(&rig.records()).to_vec();
+        assert!(nodes[1 + 2 * 2].aabb_min[0] < nodes[1 + 2 * 2].aabb_max[0]);
+        assert_eq!(rig.instance_opacity()[2], 0.6);
     }
 
     #[test]

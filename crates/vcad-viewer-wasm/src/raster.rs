@@ -33,8 +33,21 @@ pub const MAX_LIGHTS: usize = 4;
 const SAMPLES: u32 = 4;
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const UNIFORM_BYTES: u64 =
-    4 * (8 * 4 + 4 * 4 * MAX_LIGHTS as u64 + 4 * 4 * CASTERS as u64 + 4 * 2 * MAX_AXES as u64);
+const UNIFORM_BYTES: u64 = 4
+    * (8 * 4
+        + 4 * 4 * MAX_LIGHTS as u64
+        + 4 * 4 * CASTERS as u64
+        + 4 * 2 * MAX_AXES as u64
+        + 4 * STAGE_VECS as u64);
+/// The stage's vec4s at the end of the uniform (`stage` in the shader).
+const STAGE_VECS: usize = 6;
+/// Room for props (the scale reference) after the scene's triangles.
+pub const PROP_TRIANGLES: usize = 8192;
+/// Room for props' materials after the scene's table.
+pub const PROP_MATERIALS: usize = 8;
+/// Reach shell tessellation: rings pole to pole, and segments round.
+const DOME_RINGS: u32 = 48;
+const DOME_SEGMENTS: u32 = 96;
 /// The most joint axes a turned surface is matched against.
 pub const MAX_AXES: usize = 8;
 /// The lights that cast shadows onto the product itself: the key and the
@@ -71,6 +84,13 @@ struct U {
     // The joint axes in the rest frame (the parts' own): origin (w 1 when
     // the slot is used) then unit direction, for turned surfaces' grooves.
     axes: array<vec4<f32>, 16>,
+    // The stage. 0: the bench's rectangle on the floor (centre xy, half
+    // extents zw; z 0 = no bench). 1: its colour (display-encoded) and
+    // strength. 2: x its feather, y the floor quad's half-extent, z the
+    // props' first material, w the bench's corner radius. 3: the reach
+    // shell's centre and radius. 4: its colour and opacity (0 = off).
+    // 5: x the shell's soft edge at the floor (mm).
+    stage: array<vec4<f32>, 6>,
 }
 struct View { eye: vec4<f32>, right: vec4<f32>, up: vec4<f32>, fwd: vec4<f32> }
 struct Tri {
@@ -79,7 +99,7 @@ struct Tri {
     v2: vec3<f32>, n2: u32,
     material: u32, instance: u32, flags: u32, pad: u32,
 }
-// Per instance: three rows of local -> world, then (visible, 0, 0, 0).
+// Per instance: three rows of local -> world, then (visible, opacity, 0, 0).
 struct Pose { r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, flags: vec4<f32> }
 struct Mat { color: vec4<f32>, params: vec4<f32> }
 
@@ -98,6 +118,8 @@ struct V {
     // A turned surface's groove direction (world), round the joint axis it
     // was turned about; zero where there is none.
     @location(4) groove: vec3<f32>,
+    // The instance's opacity (a tool fading out of its mount).
+    @location(5) @interpolate(flat) fade: f32,
 }
 
 fn oct(bits: u32) -> vec3<f32> {
@@ -122,7 +144,7 @@ fn clip_of(w: vec3<f32>) -> vec4<f32> {
     );
 }
 
-struct Corner { ok: bool, world: vec3<f32>, normal: vec3<f32>, material: u32, local: vec3<f32>, groove: vec3<f32> }
+struct Corner { ok: bool, world: vec3<f32>, normal: vec3<f32>, material: u32, local: vec3<f32>, groove: vec3<f32>, fade: f32 }
 
 // Triangle corner `vi` in the world, or not ok for a hidden instance or an
 // unused slot of the slab's spare room (two corners equal).
@@ -144,6 +166,9 @@ fn corner(vi: u32) -> Corner {
     c.world = vec3<f32>(dot(pose.r0, h), dot(pose.r1, h), dot(pose.r2, h));
     c.normal = vec3<f32>(dot(pose.r0.xyz, n), dot(pose.r1.xyz, n), dot(pose.r2.xyz, n));
     c.material = u32(u.misc.x) + t.material;
+    // A prop's material is its own, after the scene's tables.
+    if (t.flags & 2u) != 0u { c.material = u32(u.stage[2].z) + t.material; }
+    c.fade = pose.flags.y;
     c.local = lp;
     // Turned about the joint axis whose barrel or face this is: a barrel's
     // normal points away from its axis, a faced end's lies along it; nearer
@@ -173,6 +198,10 @@ fn corner(vi: u32) -> Corner {
 }
 
 @vertex fn vs(@builtin(vertex_index) vi: u32) -> V {
+    return vertex(vi);
+}
+
+fn vertex(vi: u32) -> V {
     var o: V;
     o.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     let c = corner(vi);
@@ -183,6 +212,15 @@ fn corner(vi: u32) -> Corner {
     o.material = c.material;
     o.local = c.local;
     o.groove = c.groove;
+    o.fade = c.fade;
+    return o;
+}
+
+// As `vs`, with anything more than half faded left out: the occlusion's
+// view, which has no coverage to dither.
+@vertex fn vs_solid(@builtin(vertex_index) vi: u32) -> V {
+    var o = vertex(vi);
+    if o.fade < 0.5 { o.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
     return o;
 }
 
@@ -197,6 +235,7 @@ struct S {
     @builtin(position) pos: vec4<f32>,
     @location(0) @interpolate(flat) k: u32,
     @location(1) f: f32,
+    @location(2) @interpolate(flat) fade: f32,
 }
 struct SO { @location(0) cover: vec4<f32>, @location(1) low: vec4<f32> }
 
@@ -213,6 +252,7 @@ struct SO { @location(0) cover: vec4<f32>, @location(1) low: vec4<f32> }
     let p = lc + (w - lc) * (lc.z / h);
     o.pos = vec4<f32>(p.xy / u.floor.z, 0.5, 1.0);
     o.f = clamp(w.z / lc.z, 0.0, 0.98);
+    o.fade = c.fade;
     return o;
 }
 
@@ -220,8 +260,8 @@ struct SO { @location(0) cover: vec4<f32>, @location(1) low: vec4<f32> }
     var o: SO;
     o.cover = vec4<f32>(0.0);
     o.low = vec4<f32>(0.0);
-    o.cover[s.k] = 1.0;
-    o.low[s.k] = s.f;
+    o.cover[s.k] = s.fade;
+    o.low[s.k] = s.f * s.fade;
     return o;
 }
 
@@ -232,7 +272,7 @@ struct LD { @builtin(position) pos: vec4<f32>, @location(0) d: f32 }
     var o: LD;
     o.pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
     let c = corner(vi);
-    if !c.ok { return o; }
+    if !c.ok || c.fade < 0.5 { return o; }
     let view = u.views[k];
     let e = c.world - view.eye.xyz;
     let z = max(dot(e, view.fwd.xyz), 1e-4);
@@ -270,7 +310,7 @@ struct F { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f32> }
         vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
     );
     var o: F;
-    o.world = vec3<f32>(q[vi] * u.floor.z, 0.0);
+    o.world = vec3<f32>(q[vi] * max(u.floor.z, u.stage[2].y), 0.0);
     o.pos = clip_of(o.world);
     return o;
 }
@@ -278,8 +318,28 @@ struct F { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f32> }
 // The catcher floor, as the tracer's: black, covered by the share of the
 // light reaching it that the product blocks.
 @fragment fn fs_floor(f: F) -> @location(0) vec4<f32> {
+    // The bench: a rounded rectangle of desk top, faded out over its
+    // feather so no edge shows, shadows lying on it as on the page.
+    var bench = 0.0;
+    if u.stage[0].z > 0.0 {
+        let r = u.stage[2].w;
+        let q = abs(f.world.xy - u.stage[0].xy) - (u.stage[0].zw - vec2<f32>(r));
+        let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+        let t = clamp(-d / max(u.stage[2].x, 1.0), 0.0, 1.0);
+        bench = u.stage[1].w * t * t * (3.0 - 2.0 * t);
+    }
+    let shadow = floor_shadow(f);
+    // Premultiplied, as the resolve is read: the bench's colour under the
+    // shadow's darkening, over whatever the page is.
+    let a = 1.0 - (1.0 - bench) * (1.0 - shadow);
+    if a <= 0.0 { discard; }
+    return vec4<f32>(u.stage[1].rgb * bench * (1.0 - shadow), a);
+}
+
+// The share of the page the product's shadow darkens at this floor point.
+fn floor_shadow(f: F) -> f32 {
     let fade = 1.0 - smoothstep(u.floor.x, u.floor.y, length(f.world.xy));
-    if fade <= 0.0 { discard; }
+    if fade <= 0.0 || any(abs(f.world.xy) >= vec2<f32>(u.floor.z)) { return 0.0; }
     let uv = vec2<f32>(0.5 + 0.5 * f.world.x / u.floor.z, 0.5 - 0.5 * f.world.y / u.floor.z);
     // The blockers' height near here: read where there is enough of them,
     // a wider average where there is not.
@@ -324,8 +384,40 @@ struct F { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f32> }
         open += e;
         lit += e * (1.0 - o[k]);
     }
-    if open <= 0.0 { discard; }
-    return vec4<f32>(0.0, 0.0, 0.0, clamp(1.0 - lit / open, 0.0, 1.0) * fade);
+    if open <= 0.0 { return 0.0; }
+    return clamp(1.0 - lit / open, 0.0, 1.0) * fade;
+}
+
+// The reach shell: a sphere about the shoulder, cut at the floor, drawn
+// see-through over the frame (premultiplied), brighter toward its rim
+// and fading out where it meets the floor. Back half then front half.
+struct D { @builtin(position) pos: vec4<f32>, @location(0) world: vec3<f32> }
+@vertex fn vs_dome(@builtin(vertex_index) vi: u32) -> D {
+    let quad = vi / 6u;
+    let k = vi % 6u;
+    let ring = quad / SEGMENTS;
+    let seg = quad % SEGMENTS;
+    var di = array<u32, 6>(0u, 1u, 0u, 0u, 1u, 1u);
+    var dj = array<u32, 6>(0u, 0u, 1u, 1u, 0u, 1u);
+    let i = ring + di[k];
+    let j = seg + dj[k];
+    let th = 3.14159265 * f32(i) / f32(RINGS);
+    let ph = 6.2831853 * f32(j) / f32(SEGMENTS);
+    let n = vec3<f32>(sin(th) * cos(ph), sin(th) * sin(ph), cos(th));
+    var o: D;
+    o.world = u.stage[3].xyz + n * u.stage[3].w;
+    o.pos = clip_of(o.world);
+    return o;
+}
+@fragment fn fs_dome(d: D) -> @location(0) vec4<f32> {
+    let soft = max(u.stage[5].x, 1.0);
+    let ground = smoothstep(0.0, soft, d.world.z);
+    if ground <= 0.0 { discard; }
+    let n = normalize(d.world - u.stage[3].xyz);
+    let v = normalize(u.eye.xyz - d.world);
+    let rim = pow(1.0 - abs(dot(n, v)), 2.0);
+    let a = clamp(u.stage[4].w * (0.3 + 0.7 * rim) * ground, 0.0, 1.0);
+    return vec4<f32>(u.stage[4].rgb * a, a);
 }
 
 const PI: f32 = 3.14159265;
@@ -589,7 +681,20 @@ fn ao_at(pos: vec2<f32>, world: vec3<f32>) -> vec4<f32> {
     return select(vec4<f32>(1.0), acc / wsum, wsum > 1e-6);
 }
 
-@fragment fn fs(i: V) -> @location(0) vec4<f32> {
+struct FO { @location(0) color: vec4<f32>, @builtin(sample_mask) mask: u32 }
+
+@fragment fn fs(i: V) -> FO {
+    var out: FO;
+    // A fading instance covers that share of the pixel's four samples,
+    // dithered over a 4x4 tile so the steps between them blend away.
+    out.mask = 0xFu;
+    if i.fade < 0.999 {
+        let bayer = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+        let cell = vec2<u32>(i.pos.xy) % vec2<u32>(4u);
+        let n = u32(clamp(floor(i.fade * 4.0 + (bayer[cell.y * 4u + cell.x] + 0.5) / 16.0), 0.0, 4.0));
+        if n == 0u { discard; }
+        out.mask = (0xFu >> (4u - n)) << (cell.x % (5u - n));
+    }
     let shade = ao_at(i.pos.xy, i.world);
     let ao = shade.x;
     let m = mats[i.material];
@@ -697,7 +802,8 @@ fn ao_at(pos: vec2<f32>, world: vec3<f32>) -> vec4<f32> {
     let around = u.fill.rgb * (0.5 + 0.5 * n.z) + u.misc.w * surround / PI;
     let fe = f0 + (1.0 - f0) * pow(1.0 - nv, 5.0) * (1.0 - rough);
     c += ao * around * (diffuse * (1.0 - fe) + fe);
-    return vec4<f32>(pow(agx(c), vec3<f32>(1.0 / 2.2)), 1.0);
+    out.color = vec4<f32>(pow(agx(c), vec3<f32>(1.0 / 2.2)), 1.0);
+    return out;
 }
 "#;
 
@@ -751,8 +857,9 @@ pub struct Frame<'a> {
     pub look_at: [f32; 3],
     /// See `eye`.
     pub fov: f32,
-    /// Each instance's local -> world rows and whether it is shown.
-    pub poses: &'a [([[f32; 4]; 3], bool)],
+    /// Each instance's local -> world rows, whether it is shown, and its
+    /// opacity; the scene's instances, then the props'.
+    pub poses: &'a [([[f32; 4]; 3], bool, f32)],
     /// Added to every triangle's material index (the colourway).
     pub material_base: u32,
     /// The studio's area lights.
@@ -767,6 +874,52 @@ pub struct Frame<'a> {
     /// casters' depth maps are fitted to; without one nothing casts onto
     /// the product.
     pub focus: Option<([f32; 3], f32)>,
+    /// The stage's extras (bench, reach shell); drawn with the floor only.
+    pub stage: Stage,
+}
+
+/// What the page adds to the studio floor: a bench under the product and a
+/// see-through shell showing its reach. Raster tier only.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stage {
+    /// The bench: centre xy, half extents, corner radius, feather (mm), its
+    /// colour (display-encoded) and strength (0..1); `None` for none.
+    pub bench: Option<Bench>,
+    /// The reach shell: centre, radius (mm), colour, opacity, soft edge at
+    /// the floor (mm); `None` (or opacity 0) for none.
+    pub reach: Option<Reach>,
+}
+
+/// See [`Stage::bench`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Bench {
+    /// Centre on the floor.
+    pub center: [f32; 2],
+    /// Half extents.
+    pub half: [f32; 2],
+    /// Corner radius.
+    pub corner: f32,
+    /// How far in from the edge it fades up to full strength.
+    pub feather: f32,
+    /// Display-encoded colour.
+    pub color: [f32; 3],
+    /// Its opacity at full strength.
+    pub strength: f32,
+}
+
+/// See [`Stage::reach`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Reach {
+    /// Centre (the shoulder).
+    pub center: [f32; 3],
+    /// Radius.
+    pub radius: f32,
+    /// Display-encoded colour.
+    pub color: [f32; 3],
+    /// Opacity at the rim.
+    pub opacity: f32,
+    /// Fade-in height above the floor.
+    pub soft: f32,
 }
 
 struct Targets {
@@ -806,6 +959,11 @@ pub struct Raster {
     pair_layout: wgpu::BindGroupLayout,
     blur_layout: wgpu::BindGroupLayout,
     light_pipeline: wgpu::RenderPipeline,
+    /// The reach shell, back faces then front faces.
+    dome_pipelines: [wgpu::RenderPipeline; 2],
+    /// The scene's triangle bytes and material count: props go after them.
+    scene_bytes: u64,
+    scene_materials: u32,
     /// The casters' depth maps: one view per layer to draw into, all of
     /// them to read from, and the comparing sampler.
     caster_layers: Vec<wgpu::TextureView>,
@@ -852,9 +1010,12 @@ impl Raster {
                 entry(3, ro),
             ],
         });
+        let source = format!(
+            "const RINGS: u32 = {DOME_RINGS}u;\nconst SEGMENTS: u32 = {DOME_SEGMENTS}u;\n{WGSL}"
+        );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewer raster"),
-            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let floor_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewer raster floor"),
@@ -1079,7 +1240,7 @@ impl Raster {
         let gbuf_pipeline = pipe(
             &module,
             &pipeline_layout(&[&layout]),
-            "vs",
+            "vs_solid",
             "fs_gbuf",
             &[Some(GBUF.into())],
             Some(depth(true)),
@@ -1121,6 +1282,46 @@ impl Raster {
             Some(depth(false)),
             msaa,
         );
+        let over = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let dome = |cull| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("viewer raster reach"),
+                layout: Some(&pipeline_layout(&[&layout])),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_dome"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_dome"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: COLOR,
+                        blend: Some(wgpu::BlendState {
+                            color: over,
+                            alpha: over,
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: Some(cull),
+                    ..Default::default()
+                },
+                depth_stencil: Some(depth(false)),
+                multisample: msaa,
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        // Back faces (culling the front) first, then the front over them.
+        let dome_pipelines = [dome(wgpu::Face::Front), dome(wgpu::Face::Back)];
         let max = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
             dst_factor: wgpu::BlendFactor::One,
@@ -1222,6 +1423,9 @@ impl Raster {
             pair_layout,
             blur_layout,
             light_pipeline,
+            dome_pipelines,
+            scene_bytes: 0,
+            scene_materials: 0,
             caster_layers,
             casters,
             compare,
@@ -1252,13 +1456,18 @@ impl Raster {
         axes: &[[f32; 6]],
     ) {
         self.axes = axes.iter().take(MAX_AXES).copied().collect();
+        // The scene's slab, then room for props (zeroed: an empty slot has
+        // two equal corners and is skipped).
+        let room = PROP_TRIANGLES * crate::rig::TRIANGLE_BYTES;
         let tris = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer raster triangles"),
-            size: triangles.len().max(64) as u64,
+            size: (triangles.len() + room).max(64) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         queue.write_buffer(&tris, 0, triangles);
+        self.scene_bytes = triangles.len() as u64;
+        // Only the scene's triangles are drawn until props are set.
         self.tri_count = (triangles.len() / crate::rig::TRIANGLE_BYTES) as u32;
         self.tris = Some(tris);
         let flat: Vec<[f32; 8]> = materials
@@ -1277,9 +1486,10 @@ impl Raster {
                 ]
             })
             .collect();
+        self.scene_materials = flat.len() as u32;
         let mats = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer raster materials"),
-            size: (flat.len().max(1) * 32) as u64,
+            size: ((flat.len() + PROP_MATERIALS).max(1) * 32) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1298,6 +1508,43 @@ impl Raster {
             return;
         }
         queue.write_buffer(mats, at, bytemuck::bytes_of(&finish.clamp(-2.0, 2.0)));
+    }
+
+    /// Set the props drawn after the scene: 64-byte triangle records (flag
+    /// 2 set, material indexes into `materials`, instance indexes past the
+    /// scene's) and their materials, 8 floats each (as a colourway row).
+    /// Returns false when they do not fit the room kept for them.
+    pub fn set_props(&mut self, queue: &wgpu::Queue, triangles: &[u8], materials: &[f32]) -> bool {
+        let (Some(tris), Some(mats)) = (&self.tris, &self.mats) else {
+            return false;
+        };
+        let tb = crate::rig::TRIANGLE_BYTES;
+        if triangles.len() > PROP_TRIANGLES * tb
+            || !triangles.len().is_multiple_of(tb)
+            || materials.len() > PROP_MATERIALS * 8
+        {
+            return false;
+        }
+        // Clear the old props' room, then write the new.
+        let room = vec![0u8; PROP_TRIANGLES * tb];
+        queue.write_buffer(tris, self.scene_bytes, &room);
+        queue.write_buffer(tris, self.scene_bytes, triangles);
+        if !materials.is_empty() {
+            // Rows as the shader reads them: colour + finish, then metallic, roughness, clearcoat.
+            let rows: Vec<[f32; 8]> = materials
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|m| [m[0], m[1], m[2], m[7], m[3], m[4], m[5], m[6]])
+                .collect();
+            queue.write_buffer(
+                mats,
+                self.scene_materials as u64 * 32,
+                bytemuck::cast_slice(&rows),
+            );
+        }
+        self.tri_count = ((self.scene_bytes as usize + triangles.len()) / tb) as u32;
+        true
     }
 
     /// The size of the last frame drawn into `slot`, if any.
@@ -1372,7 +1619,7 @@ impl Raster {
         let rows: Vec<[f32; 4]> = frame
             .poses
             .iter()
-            .flat_map(|(r, shown)| [r[0], r[1], r[2], [*shown as u32 as f32, 0.0, 0.0, 0.0]])
+            .flat_map(|(r, shown, a)| [r[0], r[1], r[2], [*shown as u32 as f32, *a, 0.0, 0.0]])
             .collect();
         let bytes = (rows.len().max(1) * 16) as u64;
         if self.poses.as_ref().is_none_or(|b| b.size() < bytes) {
@@ -1501,6 +1748,48 @@ impl Raster {
                     1.0,
                 ]);
             }
+        }
+        let at = at_axes + 8 * MAX_AXES;
+        let floor_half = frame.floor.map_or(0.0, |(_, r1)| r1);
+        let mut quad = floor_half;
+        if let Some(b) = frame.stage.bench {
+            u[at..at + 8].copy_from_slice(&[
+                b.center[0],
+                b.center[1],
+                b.half[0].max(1.0),
+                b.half[1].max(1.0),
+                b.color[0],
+                b.color[1],
+                b.color[2],
+                b.strength.clamp(0.0, 1.0),
+            ]);
+            quad = quad
+                .max(b.center[0].abs() + b.half[0])
+                .max(b.center[1].abs() + b.half[1]);
+            u[at + 8] = b.feather;
+            u[at + 11] = b.corner.min(b.half[0]).min(b.half[1]).max(0.0);
+        }
+        u[at + 9] = quad;
+        u[at + 10] = self.scene_materials as f32;
+        let reach = frame
+            .stage
+            .reach
+            .filter(|r| r.opacity > 0.0 && r.radius > 0.0);
+        if let Some(r) = reach {
+            u[at + 12..at + 24].copy_from_slice(&[
+                r.center[0],
+                r.center[1],
+                r.center[2],
+                r.radius,
+                r.color[0],
+                r.color[1],
+                r.color[2],
+                r.opacity.min(1.0),
+                r.soft,
+                0.0,
+                0.0,
+                0.0,
+            ]);
         }
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&u));
 
@@ -1785,6 +2074,12 @@ impl Raster {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(1, &ao_group, &[]);
             pass.draw(0..count * 3, 0..1);
+            if reach.is_some() {
+                for p in &self.dome_pipelines {
+                    pass.set_pipeline(p);
+                    pass.draw(0..DOME_RINGS * DOME_SEGMENTS * 6, 0..1);
+                }
+            }
         }
         queue.submit(Some(encoder.finish()));
         Some(&t.resolve)
@@ -2011,5 +2306,28 @@ impl Transfer {
         }
         queue.submit(Some(encoder.finish()));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_raster_shaders_validate() {
+        use kosm_render::gpu::wgpu::naga;
+        let source = format!(
+            "const RINGS: u32 = {DOME_RINGS}u;\nconst SEGMENTS: u32 = {DOME_SEGMENTS}u;\n{WGSL}"
+        );
+        for (name, src) in [("raster", source.as_str()), ("blur", BLUR_WGSL)] {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        }
     }
 }

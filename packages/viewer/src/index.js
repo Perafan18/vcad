@@ -245,6 +245,8 @@ class Kinematics {
       hi: (l.range?.[1] ?? 0) * DEG,
     }));
     this.q = new Array(this.links.length).fill(0);
+    // Per link, a world translation riding down the chain (the exploded view; the wasm rig has the same).
+    this.slides = this.links.map(() => [0, 0, 0]);
     this.mount = manifest.mount; // { link, origin, rotation }
     this.reach = 40; // mm from the mount face out along the tool to the point that is grabbed
     // Joints the hand moves: every actuated one but the last (the tool's own roll).
@@ -259,11 +261,13 @@ class Kinematics {
     return l.lo === l.hi ? v : Math.min(l.hi, Math.max(l.lo, v));
   }
 
-  fk(q = this.q) {
+  fk(q = this.q, slides = this.slides) {
     const out = [];
     this.links.forEach((l, i) => {
       const local = aboutAxis(l.axis, l.origin, q[i]);
-      out.push(l.parent < 0 ? local : after(out[l.parent], local));
+      const m = l.parent < 0 ? local : after(out[l.parent], local);
+      const s = slides?.[i];
+      out.push(s && (s[0] || s[1] || s[2]) ? { r: m.r, t: add(m.t, s) } : m);
     });
     return out;
   }
@@ -383,6 +387,151 @@ const GRAB_RADIUS_PX = 56; // how close to the tool a press grabs it (CSS px)
 
 const ease = (t) => 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, Math.max(0, t)));
 
+// ---------------------------------------------------------------- stage extras
+//
+// Opt-in set dressing for the product page (all raster tier, studio look):
+// a bench, a scale reference, a reach shell; and the exploded view and a
+// lens-mount tool swap, which move the rig itself and so show in both tiers.
+
+const EXPLODE_GAP = 0.085; // the gap opened at each joint at t = 1, a share of the arm's rest diagonal
+const SWAP_MS = 1400; // a swapTool's default length
+const SWAP_TWIST = 45 * DEG; // the lens-mount turn
+const SWAP_BACK = 0.45; // how far a tool backs off its mount, a share of its own length
+const STAGE_FADE_MS = 450; // bench / reach fade
+// Page colours per studio theme, with the bench's and the reach shell's defaults (display-encoded rgb).
+const BENCH_COLOR = { dark: [0.11, 0.097, 0.084], light: [0.855, 0.825, 0.77] };
+const REACH_STYLE = { dark: { color: [0.96, 0.92, 0.86], opacity: 0.16 }, light: { color: [0.2, 0.17, 0.14], opacity: 0.13 } };
+// Everyday objects for scale, modelled here (mm, Z up, standing on the floor at the origin): a plain mug.
+const SCALE_REFS = { mug: { diameter: 82, height: 95, material: [0.72, 0.71, 0.69, 0, 0.32, 0.25, 0.08, 0] } };
+// Where a scale reference stands, from the base's axis: beside its foot, toward the default camera.
+const SCALE_REF_AT = [-70, -215];
+const TRI_BYTES = 64;
+
+function hexRgb(c) {
+  if (Array.isArray(c)) return c.slice(0, 3);
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(c ?? ''));
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+// A unit normal to the 32-bit octahedral code the raster shader decodes (snorm16 x 2).
+function octBits(n) {
+  const l = Math.abs(n[0]) + Math.abs(n[1]) + Math.abs(n[2]) || 1;
+  let x = n[0] / l;
+  let y = n[1] / l;
+  if (n[2] < 0) [x, y] = [(1 - Math.abs(y)) * (x >= 0 ? 1 : -1), (1 - Math.abs(x)) * (y >= 0 ? 1 : -1)];
+  const q = (v) => Math.round(Math.max(-1, Math.min(1, v)) * 32767) & 0xffff;
+  return (q(x) | (q(y) << 16)) >>> 0;
+}
+
+// Triangles of a plain mug, Ø`diameter` x `height`, as [p0, n0, p1, n1, p2, n2] lists: a lathed wall (outer,
+// rounded rim, inner, cavity floor, foot) and a D handle swept round the side.
+function mugTriangles({ diameter, height }) {
+  const R = diameter / 2;
+  const wall = 3.6;
+  const floor = 7;
+  const lip = wall / 2;
+  // The profile, outside up over the rim and down inside: [r, z] with the outward normal's [nr, nz].
+  const prof = [];
+  const P = (r, z, nr, nz) => prof.push([r, z, nr, nz]);
+  P(0, 0, 0, -1);
+  P(R - 4, 0, 0, -1);
+  for (let k = 0; k <= 4; k++) {
+    const a = -Math.PI / 2 + (k / 4) * (Math.PI / 2);
+    P(R - 4 + 4 * Math.cos(a), 4 + 4 * Math.sin(a), Math.cos(a), Math.sin(a));
+  }
+  P(R, height - lip, 1, 0);
+  for (let k = 0; k <= 6; k++) {
+    const a = (k / 6) * Math.PI;
+    P(R - lip + lip * Math.cos(a), height - lip + lip * Math.sin(a), Math.cos(a), Math.sin(a));
+  }
+  P(R - wall, floor + 3, -1, 0);
+  for (let k = 0; k <= 3; k++) {
+    const a = (k / 3) * (Math.PI / 2);
+    P(R - wall - 3 + 3 * Math.cos(a), floor + 3 - 3 * Math.sin(a), -Math.cos(a), Math.sin(a));
+  }
+  P(0, floor, 0, 1);
+  const tris = [];
+  const seg = 72;
+  const ring = (k, j) => {
+    const [r, z, nr, nz] = prof[k];
+    const a = (j / seg) * 2 * Math.PI;
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    return [[r * c, r * s, z], [nr * c, nr * s, nz]];
+  };
+  for (let k = 0; k + 1 < prof.length; k++) {
+    for (let j = 0; j < seg; j++) {
+      const a = ring(k, j);
+      const b = ring(k, j + 1);
+      const c = ring(k + 1, j + 1);
+      const d = ring(k + 1, j);
+      // Wound so the outward side faces out (the raster shades both sides; this keeps culling honest).
+      tris.push([a, b, c], [a, c, d]);
+    }
+  }
+  // The handle: a tube of radius 5.5 swept round a D in the xz plane, on the +x side.
+  const tube = 5.5;
+  const path = [];
+  const top = height * 0.78;
+  const bot = height * 0.24;
+  const mid = (top + bot) / 2;
+  const reach = R * 0.62;
+  for (let k = 0; k <= 24; k++) {
+    const a = -Math.PI / 2 + (k / 24) * Math.PI;
+    path.push([R - 1.5 + reach * Math.cos(a), 0, mid + ((top - bot) / 2) * Math.sin(a)]);
+  }
+  const around = 18;
+  const frame = (k) => {
+    const p = path[k];
+    const q = path[Math.min(path.length - 1, k + 1)];
+    const o = path[Math.max(0, k - 1)];
+    const t = norm(sub(q, o));
+    const b = [0, 1, 0];
+    const nrm = cross(b, t);
+    return { p, b, n: nrm };
+  };
+  const tubePt = (k, j) => {
+    const f = frame(k);
+    const a = (j / around) * 2 * Math.PI;
+    const d = add(scale(f.n, Math.cos(a)), scale(f.b, Math.sin(a)));
+    return [add(f.p, scale(d, tube)), d];
+  };
+  for (let k = 0; k + 1 < path.length; k++) {
+    for (let j = 0; j < around; j++) {
+      const a = tubePt(k, j);
+      const b = tubePt(k, j + 1);
+      const c = tubePt(k + 1, j + 1);
+      const d = tubePt(k + 1, j);
+      tris.push([a, c, b], [a, d, c]);
+    }
+  }
+  return tris;
+}
+
+// Triangle records (the slab's 64-byte layout) for prop `instance`, material `material` of the props' table.
+function propRecords(tris, instance, material) {
+  const buf = new ArrayBuffer(tris.length * TRI_BYTES);
+  const f = new Float32Array(buf);
+  const u = new Uint32Array(buf);
+  tris.forEach((t, i) => {
+    const o = i * 16;
+    for (let c = 0; c < 3; c++) {
+      f.set(t[c][0], o + c * 4);
+      u[o + c * 4 + 3] = octBits(t[c][1]);
+    }
+    u[o + 12] = material;
+    u[o + 13] = instance;
+    u[o + 14] = 3; // shading normals | the props' own material table
+    u[o + 15] = 0;
+  });
+  return new Uint8Array(buf);
+}
+
+// A rigid motion as the 12 row-major floats the wasm takes.
+const rows12 = (m) => [m.r[0], m.r[1], m.r[2], m.t[0], m.r[3], m.r[4], m.r[5], m.t[1], m.r[6], m.r[7], m.r[8], m.t[2]];
+
 // ---------------------------------------------------------------- viewer
 
 class Viewer {
@@ -447,6 +596,16 @@ class Viewer {
     // `raster: false` traces motion too.
     this.raster = opts.raster !== false;
     this.trace = !this.raster || opts.trace === true;
+    // Stage extras (see setBench, setScaleRef, setReach, setExplode, swapTool, setFitScale).
+    this.bench = null; // { on, opts, k (shown share, eased) }
+    this.scaleRef = null; // { id, k }
+    this.reachState = null; // { radius, opts, k, on }
+    this.explodeT = 0;
+    this.swapToken = 0;
+    this.swapping = null; // { touched: Set(instance) } while a swapTool runs
+    this.fitLock = null; // { mmPerPx } | { auto: true, refs: Map(url -> { manifest, kin }) }
+    this._fades = new Map(); // name -> { from, to, t0, ms }
+    this._offsets = new Map(); // instance -> its own-frame offset (a tool mid-swap, an exploded actuator)
     this.kin = null; // Kinematics for the current scene
     this.player = null; // { name, poses, k, from, to, t0, dur, holdUntil, pausedUntil }
     this.hand = null; // { id, plane point, offset } while the tool is held
@@ -479,6 +638,8 @@ class Viewer {
     }
     this._observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => this.resize());
     this._observer?.observe(canvas);
+    // True scale across scenes (setFitScale), from the start.
+    if (opts.fitScale != null) this.setFitScale(opts.fitScale, opts.fitScenes);
   }
 
   // ---- events
@@ -540,6 +701,7 @@ class Viewer {
 
   async load(url) {
     const token = ++this.loadToken;
+    this._cancelSwap();
     const { base, manifest } = await fetchScene(url);
     const tool = this._toolFor(manifest, this.wanted);
     const [nodes, triangles, chunk] = await Promise.all([
@@ -596,6 +758,8 @@ class Viewer {
     if (env) this.renderer.setEnvironment(new Float32Array([...env.zenith, ...env.horizon, ...env.ground]), env.intensity);
 
     this.scene = { base, manifest, tools: new Map() };
+    this.sceneUrl = url;
+    this._offsets = new Map();
     this.isReady = false;
     if (tool) {
       this._writeTool(manifest.tools[tool], chunk);
@@ -613,6 +777,10 @@ class Viewer {
     if (this.player) this.player.from = null;
     for (const j of manifest.joints) this.kin.q[j.link] = this.renderer.setAngle(j.link, (j.value ?? 0) * DEG);
     this._reach();
+    if (this.fitLock?.auto) this._addFitRef(url, manifest);
+    this._loadProps();
+    this._applyExplode();
+    this._applyStage();
     // The camera's direction is the viewer's, kept across scenes; where it
     // looks and from how far is the scene's.
     const cam = manifest.camera;
@@ -673,6 +841,7 @@ class Viewer {
     this.studio = STUDIO_THEMES[theme] ? theme : null;
     this._showTool();
     this._applyStudio();
+    this._applyStage();
     this._invalidate();
   }
 
@@ -740,6 +909,7 @@ class Viewer {
 
   async setTool(id) {
     if (this.dead || !this.scene) return;
+    this._cancelSwap();
     const scene = this.scene;
     id = id ?? null;
     if (id !== null && !(scene.manifest.tools && id in scene.manifest.tools)) {
@@ -788,6 +958,7 @@ class Viewer {
     q.forEach((v, k) => {
       if (v !== this.kin.q[k]) this.kin.q[k] = this.renderer.setAngle(k, v);
     });
+    if (this.explodeT) this._applyExplode();
     this._fitKick();
   }
 
@@ -820,6 +991,7 @@ class Viewer {
     this.stop();
     const rad = this.renderer.setAngle(joint.link, degrees * DEG);
     this.kin.q[joint.link] = rad;
+    if (this.explodeT) this._applyExplode();
     this._fitKick();
     this._invalidate();
     return rad / DEG;
@@ -831,6 +1003,463 @@ class Viewer {
     const joints = {};
     for (const j of this.scene.manifest.joints) joints[j.name.split('_')[0]] = (this.kin.q[j.link] ?? 0) / DEG;
     return { view: this.view ? [this.view.azimuth, this.view.elevation] : null, joints };
+  }
+
+  // ---- stage extras
+
+  // The arm's rest bounds: every instance but the set dressing and the tools.
+  _armBounds(manifest = this.scene.manifest) {
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    for (const n of manifest.instances) {
+      if (isSet(n) || n.tool !== undefined) continue;
+      for (let k = 0; k < 3; k++) (lo[k] = Math.min(lo[k], n.bounds[0][k])), (hi[k] = Math.max(hi[k], n.bounds[1][k]));
+    }
+    return [lo, hi];
+  }
+
+  _armDiag() {
+    const [lo, hi] = this._armBounds();
+    return Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) || 600;
+  }
+
+  _reducedMotion() {
+    return typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  // Ease `name` from `from` to `to` over `ms`, calling set(v) each frame (a newer fade of the same name wins).
+  _fade(name, from, to, ms, set) {
+    const f = { t0: performance.now(), from, to, ms };
+    this._fades.set(name, f);
+    const instant = !(ms > 0) || this._reducedMotion() || (typeof document !== 'undefined' && document.hidden);
+    const tick = () => {
+      if (this.dead || this._fades.get(name) !== f) return;
+      const p = instant ? 1 : Math.min(1, (performance.now() - f.t0) / ms);
+      set(from + (to - from) * ease(p));
+      this._applyStage();
+      this._fitKick();
+      this._invalidate();
+      if (p < 1) requestAnimationFrame(tick);
+      else this._fades.delete(name);
+    };
+    tick();
+  }
+
+  /**
+   * A faint desk top under the arm, in the studio look only (raster tier): it catches the arm's shadow and fades
+   * out toward its edges, so the page stays full bleed. `opts`: `color` (hex or [r, g, b] display-encoded; the
+   * theme's own by default), `strength` (0..1, default 1), `feather` (mm), `ms` (fade, default 450).
+   */
+  setBench(on = true, opts = {}) {
+    if (this.dead || !this.scene) return;
+    on = !!on;
+    if (on && !this.studio) console.warn('[vcad-viewer] setBench: the bench shows in the studio look only');
+    const b = (this.bench ??= { k: 0, opts: {} });
+    b.on = on;
+    if (on) b.opts = opts ?? {};
+    this._fade('bench', b.k, on ? 1 : 0, opts?.ms ?? STAGE_FADE_MS, (k) => (b.k = k));
+  }
+
+  /**
+   * One everyday object beside the base for scale (raster tier): `'mug'` (a plain mug, Ø82 x 95 mm), or `null`.
+   * `opts.at`: [x, y] mm on the floor from the base's axis (beside its foot by default).
+   */
+  setScaleRef(id, opts = {}) {
+    if (this.dead || !this.scene) return;
+    if (id != null && !(id in SCALE_REFS)) return console.warn(`[vcad-viewer] no scale reference "${id}" (have: ${Object.keys(SCALE_REFS).join(', ')})`);
+    this.scaleRef = id == null ? null : { id, opts: opts ?? {} };
+    this._applyStage();
+    this._fitKick();
+    this._invalidate();
+  }
+
+  /**
+   * A see-through shell about J2's axis showing how far the arm reaches (raster tier): `radiusMm` (a design
+   * figure the page passes; `'auto'` reads the scene's `reach` if it has one), or `null` to fade it out.
+   * `opts`: `color`, `opacity` (at the rim), `soft` (mm it fades in over above the floor, default 60),
+   * `center` (a joint name, default 'J2', or [x, y, z] mm), `fit` (true: the 'product' fit keeps the whole shell in
+   * frame; default false), `ms` (fade, default 450).
+   */
+  setReach(radiusMm, opts = {}) {
+    if (this.dead || !this.scene) return;
+    if (radiusMm === 'auto') {
+      const r = this.scene.manifest.reach;
+      radiusMm = typeof r === 'number' ? r : r?.mm;
+      if (!(radiusMm > 0)) return console.warn('[vcad-viewer] setReach("auto"): this scene has no reach figure; pass the radius');
+    }
+    const on = Number.isFinite(radiusMm) && radiusMm > 0;
+    const r = (this.reachState ??= { k: 0, radius: 0, opts: {} });
+    r.on = on;
+    if (on) (r.radius = radiusMm), (r.opts = opts ?? {});
+    this._fade('reach', r.k, on ? 1 : 0, opts?.ms ?? STAGE_FADE_MS, (k) => (r.k = k));
+  }
+
+  _reachCentre() {
+    const c = this.reachState?.opts?.center ?? 'J2';
+    if (Array.isArray(c)) return c;
+    const j = this.scene.manifest.joints.find((x) => x.name === c || x.name.split('_')[0] === c);
+    if (!j) return [0, 0, 0];
+    return apply(this.kin.fk()[j.link], this.kin.links[j.link].origin);
+  }
+
+  // Bench, reach shell and scale reference, from the state above to the wasm.
+  _applyStage() {
+    const R = this.renderer;
+    if (!R || !this.scene || !this.kin) return;
+    const theme = this.studio ?? 'dark';
+    const b = this.bench;
+    if (b && b.k > 0 && this.studio) {
+      // The scene's desk where it has one (the stills' desk), else room round the arm.
+      const desk = this.scene.manifest.instances.find(isSet);
+      const [alo, ahi] = this._armBounds();
+      const [lo, hi] = desk ? desk.bounds : [[alo[0] - 200, alo[1] - 300], [ahi[0] + 200, ahi[1] + 300]];
+      const feather = b.opts.feather ?? 0.35 * Math.min(hi[0] - lo[0], hi[1] - lo[1]);
+      const color = hexRgb(b.opts.color) ?? BENCH_COLOR[theme];
+      const strength = Math.max(0, Math.min(1, b.opts.strength ?? 1)) * b.k;
+      // Grown by half the feather, so the part at full strength is about the desk's own size.
+      const hx = (hi[0] - lo[0]) / 2 + feather / 2;
+      const hy = (hi[1] - lo[1]) / 2 + feather / 2;
+      R.setBench((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, hx, hy, feather, feather, color[0], color[1], color[2], strength);
+    } else R.setBench(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    const r = this.reachState;
+    if (r && r.k > 0 && r.radius > 0) {
+      const c = this._reachCentre();
+      const style = REACH_STYLE[theme];
+      const color = hexRgb(r.opts.color) ?? style.color;
+      const opacity = (r.opts.opacity ?? style.opacity) * r.k;
+      R.setReach(c[0], c[1], c[2], r.radius, color[0], color[1], color[2], opacity, r.opts.soft ?? 60);
+    } else R.setReach(0, 0, 0, 0, 0, 0, 0, 0, 0);
+    (this.props ?? []).forEach((id, k) => {
+      const shown = this.scaleRef?.id === id;
+      const [x, y] = (shown && this.scaleRef.opts.at) || SCALE_REF_AT;
+      // Turned so the handle points away from the base.
+      const a = Math.atan2(y, x);
+      const [c, s] = [Math.cos(a), Math.sin(a)];
+      R.setPropPose(k, new Float32Array([c, -s, 0, x, s, c, 0, y, 0, 0, 1, 0]), shown);
+    });
+  }
+
+  // The scale references' triangles, after the scene's (the raster tier drops props when a scene loads).
+  _loadProps() {
+    const n = this.scene.manifest.instances.length;
+    const ids = Object.keys(SCALE_REFS);
+    const parts = ids.map((id, k) => propRecords(mugTriangles(SCALE_REFS[id]), n + k, k));
+    const bytes = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
+    let at = 0;
+    for (const p of parts) bytes.set(p, at), (at += p.length);
+    const mats = new Float32Array(ids.flatMap((id) => SCALE_REFS[id].material));
+    this.props = this.renderer.setProps(bytes, mats, ids.length) ? ids : [];
+  }
+
+  // Points the 'product' fit keeps in frame besides the arm: a shown scale reference, and the reach shell
+  // when asked to.
+  _stagePoints() {
+    const pts = [];
+    if (this.scaleRef) {
+      const ref = SCALE_REFS[this.scaleRef.id];
+      const [x, y] = this.scaleRef.opts.at ?? SCALE_REF_AT;
+      const r = ref.diameter / 2 + 30; // the handle
+      for (let c = 0; c < 8; c++) pts.push([x + (c & 1 ? r : -r), y + (c & 2 ? r : -r), c & 4 ? ref.height : 0]);
+    }
+    const rs = this.reachState;
+    if (rs?.on && rs.opts.fit && rs.radius > 0) {
+      const c = this._reachCentre();
+      const R = rs.radius;
+      for (let k = 0; k < 8; k++) pts.push([c[0] + (k & 1 ? R : -R), c[1] + (k & 2 ? R : -R), k & 4 ? c[2] + R : 0]);
+    }
+    return pts;
+  }
+
+  /**
+   * The exploded view: `t` 0..1 opens a gap at every joint along the chain, each link sliding away from its
+   * parent along the line between their joints (as posed now). Set straight from the page's scroll: no motion of
+   * its own, and 0 is exactly the assembled arm. The tool can't be grabbed while t > 0.
+   */
+  setExplode(t) {
+    if (this.dead || !this.scene) return;
+    t = Math.max(0, Math.min(1, Number(t) || 0));
+    if (t === this.explodeT) return;
+    this.explodeT = t;
+    if (t > 0 && this.hand) this.hand = null;
+    this._applyExplode();
+    this._fitKick();
+    this._invalidate();
+  }
+
+  _applyExplode() {
+    const k = this.kin;
+    if (!k || !this.renderer) return;
+    const t = this.explodeT;
+    const was = k.slides.some((s) => s[0] || s[1] || s[2]);
+    if (!t && !was) return;
+    const T0 = k.fk(k.q, null);
+    const gap = EXPLODE_GAP * this._armDiag() * t;
+    k.links.forEach((l, i) => {
+      let s = [0, 0, 0];
+      if (gap && l.parent >= 0) {
+        const d = sub(apply(T0[i], l.origin), apply(T0[l.parent], k.links[l.parent].origin));
+        const len = Math.hypot(d[0], d[1], d[2]);
+        s = len > 1e-6 ? scale(d, gap / len) : [0, 0, gap];
+      }
+      k.slides[i] = s;
+      this.renderer.setLinkSlide(i, s[0], s[1], s[2]);
+    });
+    // Actuators baked as instances of their own (`actuator` on an instance) also slide out of their shell, along
+    // their joint's axis.
+    this.scene.manifest.instances.forEach((n, i) => {
+      if (!n.actuator || n.link == null || this.swapping?.touched.has(i)) return;
+      const ax = norm(k.links[n.link].axis ?? [0, 0, 1]);
+      const m = { r: IDENT.r, t: scale(ax, 0.6 * gap) };
+      this._offsets.set(i, m);
+      this.renderer.setInstanceOffset(i, gap ? rows12(m) : []);
+    });
+  }
+
+  /**
+   * The actuators the page can label: the scene's `actuators` (name, joint, model) when it lists them, else one
+   * per joint, named by the joint's short name, with `model` null.
+   */
+  getParts() {
+    const m = this.scene?.manifest;
+    if (!m) return [];
+    if (Array.isArray(m.actuators)) return m.actuators.map((a) => ({ name: a.name, joint: a.joint ?? null, model: a.model ?? null }));
+    return m.joints.map((j) => ({ name: j.name.split('_')[0], joint: j.name, model: null }));
+  }
+
+  // A world point for `name`: an actuator (by name or joint), a joint (on its axis), or an instance / link (its
+  // posed bounds' centre); exploded and posed as drawn now.
+  _partPoint(name) {
+    const m = this.scene.manifest;
+    const k = this.kin;
+    const T = k.fk();
+    const short = (j) => j?.split('_')[0];
+    const a = m.actuators?.find((x) => x.name === name || x.joint === name || short(x.joint) === name);
+    const joint = m.joints.find((j) => j.name === (a?.joint ?? name) || short(j.name) === (a ? short(a.joint) : name));
+    const own = a ? m.instances.map((n, i) => [n, i]).filter(([n]) => n.actuator === a.name) : [];
+    const named = own.length ? own : a || joint ? [] : m.instances.map((n, i) => [n, i]).filter(([n]) => (
+      n.name === name || n.name.split('#')[0] === name || (n.link != null && m.links[n.link]?.name === name)
+    ) && (n.tool === undefined || n.tool === (this.tool ?? null)));
+    if (named.length) {
+      const lo = [Infinity, Infinity, Infinity];
+      const hi = [-Infinity, -Infinity, -Infinity];
+      for (const [n, i] of named) {
+        const M = this._instancePose(n, i, T);
+        for (let c = 0; c < 8; c++) {
+          const p = apply(M, [n.bounds[c & 1][0], n.bounds[(c >> 1) & 1][1], n.bounds[(c >> 2) & 1][2]]);
+          for (let q = 0; q < 3; q++) (lo[q] = Math.min(lo[q], p[q])), (hi[q] = Math.max(hi[q], p[q]));
+        }
+      }
+      return scale(add(lo, hi), 0.5);
+    }
+    if (joint) return apply(T[joint.link], k.links[joint.link].origin);
+    return null;
+  }
+
+  /**
+   * Where part `name` is on the canvas, in CSS px within it: an actuator from getParts() (its joint's axis, or
+   * its own instance when the scene bakes one), a joint ('J2'), an instance or a link. Null if there is no such
+   * part or it is behind the eye. Follows the pose, the explode and the camera.
+   */
+  partScreen(name) {
+    if (this.dead || !this.scene || !this.cam) return null;
+    const p = this._partPoint(name);
+    return p ? this._project(p) : null;
+  }
+
+  // An instance's world pose: its link's (exploded) pose after its own offset.
+  _instancePose(n, i, T = this.kin.fk()) {
+    const L = n.link == null ? IDENT : T[n.link];
+    const off = this._offsets.get(i);
+    return off ? after(L, off) : L;
+  }
+
+  _toolInstances(id) {
+    const out = [];
+    this.scene.manifest.instances.forEach((n, i) => n.tool !== undefined && n.tool === id && out.push(i));
+    return out;
+  }
+
+  /**
+   * Change tools as the lens mount does: the mounted tool turns -45° about its axis, backs off along it and fades;
+   * then the new one comes in along the axis, turns +45° and seats. `opts.ms` is the whole change (default 1400).
+   * Resolves true when the new tool is seated, false if it could not load or a later setTool / swapTool /
+   * loadScene took over (the tools are left as that call says). Never rejects. Under reduced motion or in a
+   * hidden tab it is setTool. `setTool` stays instant.
+   */
+  async swapTool(id, { ms = SWAP_MS } = {}) {
+    if (this.dead || !this.scene) return false;
+    id = id ?? null;
+    const scene = this.scene;
+    if (id !== null && !(scene.manifest.tools && id in scene.manifest.tools)) {
+      console.warn(`[vcad-viewer] this scene has no tool "${id}"`);
+      return false;
+    }
+    if (id === this.tool && !this.swapping) return true;
+    this._cancelSwap();
+    const token = ++this.swapToken;
+    ++this.toolToken; // an earlier setTool still loading loses to this
+    if (this._reducedMotion() || document.hidden || !(ms > 0) || !this.kin.mount) {
+      await this.setTool(id);
+      return this.tool === id;
+    }
+    // The new tool's chunk first, so the motion never waits on the network.
+    if (id !== null && scene.tools.get(id) !== 'ready') {
+      try {
+        const chunk = await this._fetchTool(scene.base, scene.manifest.tools[id]);
+        if (this.dead || this.scene !== scene) return false;
+        this._writeTool(scene.manifest.tools[id], chunk);
+        scene.tools.set(id, 'ready');
+      } catch (e) {
+        if (!this.dead) this._warn(e instanceof Error ? e : new Error(String(e)));
+        return false;
+      }
+    }
+    if (token !== this.swapToken || this.dead || this.scene !== scene) return false;
+    this.wanted = id;
+    this.hand = null;
+    const M = this.kin.mount;
+    const o = M.origin;
+    const dir = norm([-M.rotation[0][2], -M.rotation[1][2], -M.rotation[2][2]]);
+    const length = (insts) => Math.max(20, ...insts.flatMap((i) => {
+      const b = scene.manifest.instances[i].bounds;
+      return [0, 1, 2, 3, 4, 5, 6, 7].map((c) => dot(sub([b[c & 1][0], b[(c >> 1) & 1][1], b[(c >> 2) & 1][2]], o), dir));
+    }));
+    const from = this.tool === null ? [] : this._toolInstances(this.tool);
+    const to = id === null ? [] : this._toolInstances(id);
+    const bare = this._toolInstances(null);
+    this.swapping = { token, touched: new Set([...from, ...to]) };
+    const place = (insts, twist, back, opacity) => {
+      const m = aboutAxis(dir, o, twist);
+      const off = { r: m.r, t: add(m.t, scale(dir, back)) };
+      for (const i of insts) {
+        this._offsets.set(i, off);
+        this.renderer.setInstanceOffset(i, rows12(off));
+        this.renderer.setInstanceOpacity(i, opacity);
+      }
+    };
+    const show = (insts, on) => insts.forEach((i) => this.renderer.setVisible(i, on));
+    const run = (dur, f) => new Promise((resolve) => {
+      const t0 = performance.now();
+      const tick = () => {
+        if (token !== this.swapToken || this.dead) return resolve(false);
+        const p = Math.min(1, (performance.now() - t0) / dur);
+        f(ease(p));
+        this._fitKick();
+        this._invalidate();
+        if (p >= 1) resolve(true);
+        else requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+    const quarter = ms / 4;
+    if (from.length) {
+      const back = SWAP_BACK * length(from);
+      if (!(await run(quarter, (e) => place(from, -SWAP_TWIST * e, 0, 1)))) return false;
+      show(bare, true);
+      if (!(await run(quarter, (e) => place(from, -SWAP_TWIST, back * e, 1 - e)))) return false;
+    }
+    // Over to the new tool: the old one gone, the bare flange shown until the new one seats.
+    this.tool = id;
+    this._showTool();
+    this._applyStudio();
+    this._reach();
+    if (to.length) {
+      const back = SWAP_BACK * length(to);
+      place(to, -SWAP_TWIST, back, 0);
+      show(bare, true);
+      if (!(await run(quarter, (e) => place(to, -SWAP_TWIST, back * (1 - e), e)))) return false;
+      show(bare, false);
+      if (!(await run(quarter, (e) => place(to, -SWAP_TWIST * (1 - e), 0, 1)))) return false;
+    }
+    this._endSwap();
+    return true;
+  }
+
+  _cancelSwap() {
+    if (!this.swapping) return;
+    this.swapToken++;
+    this._endSwap();
+  }
+
+  // Every tool back at its mount, whole, and exactly one end-of-arm instance shown.
+  _endSwap() {
+    const sw = this.swapping;
+    this.swapping = null;
+    if (!sw || !this.renderer || !this.scene) return;
+    for (const i of sw.touched) {
+      this._offsets.delete(i);
+      this.renderer.setInstanceOffset(i, []);
+      this.renderer.setInstanceOpacity(i, 1);
+    }
+    this._showTool();
+    this._fitKick();
+    this._invalidate();
+  }
+
+  /**
+   * True scale across scenes for the 'product' fit. A number: millimetres per CSS pixel at the framing's centre,
+   * as a floor (the camera still backs off if the arm would clip). `'auto'`: fit every scene this viewer has
+   * loaded since, plus `scenes` (scene.json URLs, fetched now), posed alike, so Mini, Pro and Max share one
+   * framing and the bigger arm reads bigger: the largest never clips. `null` turns it off.
+   */
+  setFitScale(value, scenes = []) {
+    if (this.dead) return;
+    if (value == null || value === false) this.fitLock = null;
+    else if (value === 'auto') {
+      this.fitLock = { auto: true, refs: new Map() };
+      if (this.scene) this._addFitRef(this.sceneUrl, this.scene.manifest);
+      for (const url of scenes ?? []) {
+        fetchScene(url)
+          .then(({ manifest }) => this.fitLock?.auto && this._addFitRef(url, manifest))
+          .catch((e) => !this.dead && this._warn(e instanceof Error ? e : new Error(String(e))));
+      }
+    } else if (Number(value) > 0) this.fitLock = { mmPerPx: Number(value) };
+    else return console.warn(`[vcad-viewer] setFitScale: ${value} is not a scale`);
+    if (this.scene) {
+      this._fitKick();
+      this._invalidate();
+    }
+  }
+
+  /** Millimetres per CSS pixel at the framing's centre, as drawn now (null before a frame). */
+  getFitScale() {
+    if (!this.cam || !this._camD) return null;
+    return (2 * this._camD * this.cam.tan) / Math.max(1, this.canvas.clientHeight);
+  }
+
+  _addFitRef(url, manifest) {
+    if (!this.fitLock?.auto || !url) return;
+    const key = new URL(url, document.baseURI).href;
+    if (this.fitLock.refs.has(key)) return;
+    this.fitLock.refs.set(key, { manifest, kin: new Kinematics(manifest) });
+    this._fitKick();
+    this._invalidate();
+  }
+
+  // A fit reference's points, posed as the shown arm is (by joint short name), with all of its tools.
+  _refPoints(ref) {
+    const m = ref.manifest;
+    const k = ref.kin;
+    const q = k.q.slice();
+    const cur = this.scene.manifest.joints;
+    for (const j of m.joints) {
+      const c = cur.find((x) => x.name.split('_')[0] === j.name.split('_')[0]);
+      q[j.link] = c ? k.clamp(j.link, this.kin.q[c.link] ?? 0) : (j.value ?? 0) * DEG;
+    }
+    const T = k.fk(q, null);
+    const pts = [];
+    // Every tool it has, so the shared scale holds whichever tool (or none) is shown.
+    for (const n of m.instances) {
+      if (isSet(n)) continue;
+      const M = n.link == null ? IDENT : T[n.link];
+      for (let c = 0; c < 8; c++) pts.push(apply(M, [n.bounds[c & 1][0], n.bounds[(c >> 1) & 1][1], n.bounds[(c >> 2) & 1][2]]));
+    }
+    return pts;
+  }
+
+  // Whether the tracer may take over at rest: not while the raster-only set dressing is out.
+  _tracing() {
+    return this.trace && !(this.bench?.k > 0 || this.scaleRef || this.reachState?.k > 0);
   }
 
   // ---- motion
@@ -1013,16 +1642,18 @@ class Viewer {
   _productPoints() {
     const m = this.scene.manifest;
     const qs = [this.kin.q];
-    const shown = m.instances.filter((n) => !isSet(n) && (n.tool === undefined || n.tool === (this.tool ?? null)));
+    // Mid-swap, both tools (the outgoing one backing off) count.
+    const swapped = this.swapping?.touched;
+    const shown = m.instances.filter((n, i) => !isSet(n) && (n.tool === undefined || n.tool === (this.tool ?? null) || swapped?.has(i)));
     const pts = [];
     for (const q of qs) {
       const T = this.kin.fk(q);
       for (const n of shown) {
-        const M = n.link == null ? IDENT : T[n.link];
+        const M = this._instancePose(n, m.instances.indexOf(n), T);
         for (let c = 0; c < 8; c++) pts.push(apply(M, [n.bounds[c & 1][0], n.bounds[(c >> 1) & 1][1], n.bounds[(c >> 2) & 1][2]]));
       }
     }
-    return pts;
+    return pts.concat(this._stagePoints());
   }
 
   // Target and distance that fit `pts` in the frustum looking along `f` (unit) with right `r` and up `u`.
@@ -1057,6 +1688,17 @@ class Viewer {
       target = add(target, add(scale(r, ((x0 + x1) / 2) * d), scale(u, ((y0 + y1) / 2) * d)));
     }
     return { target, d };
+  }
+
+  // The 'product' fit's goal, at true scale when setFitScale asks for it: every reference arm posed alike and
+  // fitted together, and a set scale as a floor on the distance. Either way the shown arm never clips.
+  _lockedFit(f, r, u, tan, aspect) {
+    let pts = this._productPoints();
+    const lock = this.fitLock;
+    if (lock?.refs) for (const ref of lock.refs.values()) pts = pts.concat(this._refPoints(ref));
+    const goal = this._fitPoints(pts, f, r, u, tan, aspect);
+    if (lock?.mmPerPx) goal.d = Math.max(goal.d, (lock.mmPerPx * this.canvas.clientHeight) / (2 * tan));
+    return goal;
   }
 
   // Another eased framing step next frame (the 'product' fit), while the framing is still on its way.
@@ -1095,7 +1737,7 @@ class Viewer {
       const f0 = scale(back, -1);
       const r0 = norm(cross(f0, [0, 0, 1]));
       // Held still while the tool is in the hand: the drag plane is the camera's, so it must not move under it.
-      const goal = this.hand && this._fitCur ? this._fitCur : this._fitPoints(this._productPoints(), f0, r0, cross(r0, f0), tan, aspect);
+      const goal = this.hand && this._fitCur ? this._fitCur : this._lockedFit(f0, r0, cross(r0, f0), tan, aspect);
       // Ease toward the pose's framing, backing off quicker than closing in so a move clips for a frame at most.
       const now = performance.now();
       let cur = this._fitCur;
@@ -1112,11 +1754,14 @@ class Viewer {
       if (off > 0.2) this._fitKick();
     }
     const [tx, ty, tz] = target;
+    this._camD = d;
     const eye = [tx + d * back[0], ty + d * back[1], tz + d * back[2]];
     this.renderer.setCamera(eye[0], eye[1], eye[2], tx, ty, tz, cam.fov * DEG);
     const f = norm(sub(target, eye));
     const r = norm(cross(f, [0, 0, 1]));
     this.cam = { eye, f, r, u: cross(r, f), tan, aspect };
+    // The reach shell follows the shoulder (it moves in the exploded view).
+    if (this.reachState?.k > 0) this._applyStage();
   }
 
   // World point -> CSS pixels in the canvas box.
@@ -1139,7 +1784,7 @@ class Viewer {
   }
 
   _hitsTool(clientX, clientY) {
-    if (!this.grabbable || !this.cam || !this.kin?.mount) return false;
+    if (!this.grabbable || !this.cam || !this.kin?.mount || this.explodeT > 0 || this.swapping) return false;
     const t = this.kin.tool();
     const s = t && this._project(t.p);
     if (!s) return false;
@@ -1292,7 +1937,7 @@ class Viewer {
     }
     const still = !this.pointer && !this.hand && performance.now() - this.lastChange >= SETTLE_DELAY_MS;
     // (A settle needs a measured draft pass to size itself: the first few after start-up are waited for.)
-    if (this.phase === 'draft' && still && this.frame > 0 && this.raster && !this.trace) {
+    if (this.phase === 'draft' && still && this.frame > 0 && this.raster && !this._tracing()) {
       // The raster frame is the picture: settled as soon as it is drawn.
       this.phase = 'idle';
       this.stats.settleMs = 0;
@@ -1552,6 +2197,15 @@ export async function createViewer(canvas, opts = {}) {
     play: (name) => v.play(name),
     setStudio: (theme) => v.setStudio(theme),
     toolScreen: () => v.toolScreen(),
+    setBench: (on, opts) => v.setBench(on, opts),
+    setScaleRef: (id, opts) => v.setScaleRef(id, opts),
+    setReach: (radiusMm, opts) => v.setReach(radiusMm, opts),
+    setFitScale: (value, scenes) => v.setFitScale(value, scenes),
+    getFitScale: () => v.getFitScale(),
+    setExplode: (t) => v.setExplode(t),
+    getParts: () => v.getParts(),
+    partScreen: (name) => v.partScreen(name),
+    swapTool: (id, opts) => v.swapTool(id, opts),
     stop: () => v.stop(),
     resize: () => v.resize(),
     destroy: () => v.destroy(),

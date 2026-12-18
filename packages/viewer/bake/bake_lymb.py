@@ -175,8 +175,17 @@ def child(spec):
     pose = dict(R.DESK_POSES[spec['pose']])
     # The J7 output face centre in the tool link's rest frame (m): where the chuk's z = 0 sits.
     mount = [F.stations()['xt'] + at[0], at[1], F.Z_SH + at[2]]
-    json.dump(dict(links=links, parts=parts, materials=mats, ranges=ranges, pose=pose, mount=mount, at=list(at)),
-              sys.stdout)
+    # The motor at each joint (rose_fork's J<n>M, the same dict as RS04 etc.), named for the page's labels. EDU05 is
+    # RobStride's EduLite 05, sold as EL05.
+    motors = {id(v): k.replace('EDU', 'EL') for k, v in vars(F).items() if re.fullmatch(r'(RS|EDU)\d\d', k) and isinstance(v, dict)}
+    actuators = []
+    for l in links:
+        n = re.match(r'J(\d+)', l['joint'] or '')
+        model = motors.get(id(getattr(F, 'J%sM' % n.group(1), None))) if n else None
+        if model:
+            actuators.append(dict(name='J%s %s' % (n.group(1), model), joint=l['joint'], model=model))
+    json.dump(dict(links=links, parts=parts, materials=mats, ranges=ranges, pose=pose, mount=mount, at=list(at),
+                   actuators=actuators), sys.stdout)
 
 
 def run_child(src, env, spec):
@@ -664,7 +673,7 @@ def bake(name, out_root, work_root):
         source=dict(arm=git(ARM), tools=git(TOOL), gryp=git(GRYP), vcad=git(REPO), rose_arm=rose_arm, pose=POSE),
         slabs=slabs, links=links, joints=joints, instances=inst_out,
         materials=mat_names, colorways=ways, defaultColorway=colourways[0], variants=list(VARIANTS),
-        tools=tools_out,
+        tools=tools_out, actuators=info.get('actuators', []),
         mount=dict(link=link_names.index('tool'), origin=[round(v, 4) for v in tm], rotation=[list(r) for r in MOUNT_R]),
         camera=CAMERA, look=LOOK,
     )

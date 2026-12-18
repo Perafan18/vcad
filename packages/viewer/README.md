@@ -43,6 +43,14 @@ colourway or mounting a tool rewrites a few hundred bytes of one GPU buffer.
 | `viewer.setFit(mode)` | `'product'` or `'scene'`, as the `fit` option. |
 | `viewer.play(name = 'showcase'): boolean` | Start a motion loop: the arm eases between poses (offsets from the baked pose, pulled back until the tool stays in frame) and holds each for about 3 s, long enough to settle sharp. `false` under `prefers-reduced-motion`. Pauses while the tool is held, for 3 s after it is let go, while the tab is hidden and while the canvas is offscreen. |
 | `viewer.stop()` | Stop the loop where it is. `setJoint` stops it too: a pose the page sets wins. |
+| `viewer.setBench(on = true, { color?, strength?, feather?, ms? })` | A faint desk top under the arm in the studio look: it catches the arm's shadow and fades out toward its edges (no visible rectangle). `color` is hex or `[r, g, b]`; the theme's own by default. `strength` 0..1, `feather` mm, `ms` the fade (450). |
+| `viewer.setScaleRef('mug' \| null, { at? })` | One plain object beside the base for scale: `'mug'` is Ø82 × 95 mm in a neutral glaze. `at`: `[x, y]` mm on the floor from the base's axis. |
+| `viewer.setReach(radiusMm \| 'auto' \| null, { color?, opacity?, soft?, center?, fit?, ms? })` | A see-through hemisphere about J2's axis (`center`: a joint name or `[x, y, z]` mm), fading in over `ms` and out on `null`. The radius is a design figure the page passes; `'auto'` reads the scene's `reach` if it has one. `soft`: mm it fades in over above the floor (60). `fit: true` keeps the whole shell in the 'product' framing. |
+| `viewer.setFitScale(mmPerPx \| 'auto' \| null, scenes = [])` | True scale for the 'product' fit. A number holds that many mm per CSS px at the framing's centre (a floor: the camera still backs off rather than clip). `'auto'` frames the union of every scene loaded since plus `scenes` (scene.json URLs), posed alike and with all their tools, so Mini / Pro / Max share one scale and the largest never clips. Also the `fitScale` / `fitScenes` options. `viewer.getFitScale()` reads mm per px as drawn. |
+| `viewer.setExplode(t)` | `t` 0..1 opens a gap at every joint, each link sliding away from its parent along the line between their joints. No motion of its own: drive it from scroll; `0` is exactly the assembled arm. The tool can't be grabbed while `t > 0`. |
+| `viewer.getParts(): { name, joint, model }[]` | The actuators to label: the scene's `actuators` (`"J1 RS04"`, its joint, its motor) when it lists them, else one per joint named by its short name, `model` null. |
+| `viewer.partScreen(name): [x, y] \| null` | Where a part is in CSS px within the canvas: an actuator from `getParts()`, a joint (`'J2'`), an instance or a link. Follows the pose, the explode and the camera; null if behind the eye. |
+| `viewer.swapTool(id \| null, { ms = 1400 }): Promise<boolean>` | A lens-mount change: the mounted tool turns −45° about its axis, backs off along it and fades; the new one comes in, turns +45° and seats. Resolves `true` when seated, `false` if it couldn't load or a later `setTool` / `swapTool` / `loadScene` took over. Never rejects. Under reduced motion or in a hidden tab it is `setTool`. |
 | `viewer.toolScreen(): [x, y] \| null` | The grab point in CSS px within the canvas, for placing a "drag me" hint. |
 | `viewer.resize()` | Re-read the canvas's CSS size. A `ResizeObserver` already calls it; this is for the cases one misses. |
 | `viewer.destroy()` | Stop, drop listeners and GPU resources. |
@@ -158,6 +166,12 @@ Behaviour worth knowing:
 - `viewer.stats` (not part of the contract) holds what the loop last
   measured: draft pass time and size, settle time and size.
 
+**Stage overlays** (bench, scale reference, reach shell, swap fade) are drawn by
+the raster tier only; while any of the first three is on, `trace: true` holds
+the tracer off so the still matches what the page shows. The exploded view and
+the swap's offsets are in the rig, so the tracer draws them too. All of them are off by
+default, so a page that doesn't call them draws exactly what it did before.
+
 ## Scene format
 
 `scene.json` (`format: "vcad-viewer-scene"`, `version: 1`), millimetres, Z up:
@@ -169,6 +183,8 @@ Behaviour worth knowing:
 | `joints` | `{ name, link, range: [lo, hi] degrees, value }`; `value` is the pose the scene opens in. |
 | `instances` | `{ name, link, root, bounds, tool? }`: one BLAS each. `tool: "<id>"` shows only while that tool is mounted, `tool: null` only while none is. |
 | `materials`, `colorways`, `defaultColorway`, `variants?` | Material names, and per colourway one row per material: `[r, g, b, metallic, roughness, clearcoat, clearcoat_roughness, finish]` (linear). `finish` is raster-only and the tracer ignores it. A positive value (1 full) gives a fine moulded grain, fixed to the part and faded out where it would be finer than a pixel. A negative value makes the surface turned (-1 full): its highlight is drawn out across grooves that run round the nearest joint axis, both on barrels and on faced ends. |
+| `actuators?` | `{ name, joint, model }`: the motor at each joint (`"J1 RS04"`), for labels. An instance with `actuator: "<name>"` is that actuator's own geometry and slides along its joint's axis in the exploded view. |
+| `reach?` | A design reach radius in mm for `setReach('auto')`. |
 | `tools` | `{ id: { nodes, triangles } }`, each `{ url, bytes, offset, stride, filter }`: bytes to write into the slab at `offset`. |
 | `mount` | The tool mount: `{ link, origin, rotation }`, the frame a tool's geometry was placed in on that link. |
 | `camera` | `{ target, distance, fov, aspect, azimuth, elevation, elevationRange }` |

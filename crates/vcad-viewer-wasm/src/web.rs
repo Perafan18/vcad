@@ -501,11 +501,12 @@ const TAA_PARAM_BYTES: u64 = 176;
 /// half-angle tangent), right (`.w` the aspect), up; kosm's derived basis.
 /// What a raster frame is drawn from, gathered from the renderer's state.
 struct RasterParts {
-    rows: Vec<([[f32; 4]; 3], bool)>,
+    rows: Vec<([[f32; 4]; 3], bool, f32)>,
     lights: Vec<kosm_render::gpu::GpuAreaLight>,
     fill: [f32; 3],
     floor: Option<(f32, f32)>,
     focus: Option<([f32; 3], f32)>,
+    stage: crate::raster::Stage,
 }
 
 impl RasterParts {
@@ -514,12 +515,15 @@ impl RasterParts {
         studio: Option<Studio>,
         eye: [f32; 3],
         scene_lights: &[kosm_render::gpu::GpuAreaLight],
+        props: &[([[f32; 4]; 3], bool)],
+        stage: crate::raster::Stage,
     ) -> Self {
-        let rows = rig
+        let mut rows: Vec<([[f32; 4]; 3], bool, f32)> = rig
             .instance_poses()
             .iter()
             .zip(rig.instance_visibility())
-            .map(|(p, shown)| {
+            .zip(rig.instance_opacity())
+            .map(|((p, shown), opacity)| {
                 let row = |k: usize| {
                     [
                         p.r[k][0] as f32,
@@ -528,9 +532,10 @@ impl RasterParts {
                         p.t[k] as f32,
                     ]
                 };
-                ([row(0), row(1), row(2)], shown)
+                ([row(0), row(1), row(2)], shown, opacity)
             })
             .collect();
+        rows.extend(props.iter().map(|(r, shown)| (*r, *shown, 1.0)));
         let (lights, fill, floor, focus) = match studio {
             Some(st) => {
                 let az = (eye[1] - st.center[1]).atan2(eye[0] - st.center[0]);
@@ -550,6 +555,7 @@ impl RasterParts {
             fill,
             floor,
             focus,
+            stage,
         }
     }
 
@@ -571,6 +577,7 @@ impl RasterParts {
             bounce: RASTER_BOUNCE,
             floor: self.floor,
             focus: self.focus,
+            stage: self.stage,
         }
     }
 }
@@ -688,6 +695,11 @@ pub struct Renderer {
     studio: Option<Studio>,
     /// The camera azimuth the rig was last placed for.
     studio_azimuth: f32,
+    /// Props drawn by the raster tier after the scene (the scale
+    /// reference): each one's local -> world rows and whether it is shown.
+    props: Vec<([[f32; 4]; 3], bool)>,
+    /// The bench and the reach shell (raster tier).
+    stage: crate::raster::Stage,
 }
 
 const BLIT_WGSL: &str = r#"
@@ -1044,6 +1056,8 @@ impl Renderer {
             headroom: 1.0,
             studio: None,
             studio_azimuth: f32::NAN,
+            props: Vec::new(),
+            stage: Default::default(),
             taa_latest: None,
             motion: false,
             motion_passes: 0,
@@ -1273,6 +1287,135 @@ impl Renderer {
     pub fn set_visible(&mut self, instance: u32, visible: bool) {
         self.pose_dirty = true;
         self.rig.set_visible(instance as usize, visible);
+    }
+
+    /// Slide link `link` (and everything riding on it) by `(x, y, z)` mm in
+    /// the world: the exploded view. Zero puts it back.
+    #[wasm_bindgen(js_name = setLinkSlide)]
+    pub fn set_link_slide(&mut self, link: u32, x: f64, y: f64, z: f64) {
+        self.pose_dirty = true;
+        self.rig.set_slide(link as usize, [x, y, z]);
+    }
+
+    /// Move instance `instance` in its own (rest) frame before its link's
+    /// pose: `rows` is a 3x4, row-major (rotation then translation per row).
+    /// Anything but 12 finite floats puts it back to the identity.
+    #[wasm_bindgen(js_name = setInstanceOffset)]
+    pub fn set_instance_offset(&mut self, instance: u32, rows: &[f64]) {
+        self.pose_dirty = true;
+        let mut m = crate::rig::Rigid::IDENTITY;
+        if rows.len() == 12 && rows.iter().all(|v| v.is_finite()) {
+            for k in 0..3 {
+                m.r[k] = [rows[4 * k], rows[4 * k + 1], rows[4 * k + 2]];
+                m.t[k] = rows[4 * k + 3];
+            }
+        }
+        self.rig.set_offset(instance as usize, m);
+    }
+
+    /// How much of instance `instance` is drawn, 0..1: the raster tier
+    /// dithers it, the tracer shows it from 0.5.
+    #[wasm_bindgen(js_name = setInstanceOpacity)]
+    pub fn set_instance_opacity(&mut self, instance: u32, opacity: f32) {
+        self.pose_dirty = true;
+        self.rig.set_opacity(instance as usize, opacity);
+    }
+
+    /// Props for the raster tier, drawn after the scene (see
+    /// [`crate::raster::Raster::set_props`]). Their poses start hidden.
+    /// Returns false if they did not fit.
+    #[wasm_bindgen(js_name = setProps)]
+    pub fn set_props(&mut self, triangles: &[u8], materials: &[f32], count: u32) -> bool {
+        let Ok(ctx) = GpuContext::require() else {
+            return false;
+        };
+        let ok = self
+            .raster
+            .as_mut()
+            .is_some_and(|r| r.set_props(&ctx.queue, triangles, materials));
+        let hidden = (
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            false,
+        );
+        self.props = vec![hidden; if ok { count as usize } else { 0 }];
+        self.pose_dirty = true;
+        ok
+    }
+
+    /// Place prop `k` (3x4 rows, row-major) and show or hide it.
+    #[wasm_bindgen(js_name = setPropPose)]
+    pub fn set_prop_pose(&mut self, k: u32, rows: &[f32], shown: bool) {
+        let Some(p) = self.props.get_mut(k as usize) else {
+            return;
+        };
+        if rows.len() == 12 {
+            p.0 = [
+                [rows[0], rows[1], rows[2], rows[3]],
+                [rows[4], rows[5], rows[6], rows[7]],
+                [rows[8], rows[9], rows[10], rows[11]],
+            ];
+        }
+        p.1 = shown;
+        self.pose_dirty = true;
+    }
+
+    /// The bench under the product (raster tier, studio look): a rounded
+    /// rectangle `(cx, cy) ± (hx, hy)` mm with corner radius `corner`,
+    /// fading in over `feather` mm from its edge, in display-encoded `rgb`
+    /// at `strength`. `strength` 0 turns it off.
+    #[wasm_bindgen(js_name = setBench)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_bench(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        hx: f32,
+        hy: f32,
+        corner: f32,
+        feather: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        strength: f32,
+    ) {
+        self.stage.bench = (strength > 0.0).then_some(crate::raster::Bench {
+            center: [cx, cy],
+            half: [hx, hy],
+            corner,
+            feather,
+            color: [r, g, b],
+            strength,
+        });
+    }
+
+    /// The reach shell (raster tier): a sphere of `radius` mm about `(cx,
+    /// cy, cz)`, cut at the floor and fading in over `soft` mm above it, in
+    /// display-encoded `rgb`, `opacity` at its rim. `opacity` 0 turns it off.
+    #[wasm_bindgen(js_name = setReach)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_reach(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        radius: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        opacity: f32,
+        soft: f32,
+    ) {
+        self.stage.reach = (opacity > 0.0 && radius > 0.0).then_some(crate::raster::Reach {
+            center: [cx, cy, cz],
+            radius,
+            color: [r, g, b],
+            opacity,
+            soft,
+        });
     }
 
     /// Pick the live material table: the offset of a colourway's first
@@ -1773,8 +1916,14 @@ impl Renderer {
         if present && self.light_transfer {
             if let Some(r) = self.raster.as_mut() {
                 if let Some(full_size) = r.size(crate::raster::MOTION) {
-                    let parts =
-                        RasterParts::of(&self.rig, self.studio, self.eye, &self.raster_lights);
+                    let parts = RasterParts::of(
+                        &self.rig,
+                        self.studio,
+                        self.eye,
+                        &self.raster_lights,
+                        &self.props,
+                        self.stage,
+                    );
                     let frame =
                         parts.frame(self.eye, self.look_at, self.fov, self.rig.material_base());
                     r.draw(
@@ -1921,7 +2070,14 @@ impl Renderer {
     #[wasm_bindgen(js_name = renderRaster)]
     pub fn render_raster(&mut self, width: u32, height: u32) -> Result<js_sys::Promise, JsValue> {
         let ctx = GpuContext::require().map_err(js_err)?;
-        let parts = RasterParts::of(&self.rig, self.studio, self.eye, &self.raster_lights);
+        let parts = RasterParts::of(
+            &self.rig,
+            self.studio,
+            self.eye,
+            &self.raster_lights,
+            &self.props,
+            self.stage,
+        );
         let frame = parts.frame(self.eye, self.look_at, self.fov, self.rig.material_base());
         self.under_lit = false;
         let size = (width.max(1), height.max(1));
