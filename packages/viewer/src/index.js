@@ -575,6 +575,8 @@ class Viewer {
     // showcase loop's reach fitted to the canvas whatever its shape, `fitMargin` of it left clear on each side).
     this.fit = opts.fit === 'product' ? 'product' : 'scene';
     this.fitMargin = opts.fitMargin ?? 0.06;
+    // CSS px at each side of the canvas the 'product' fit keeps the arm out of (page text over a full-bleed canvas).
+    this.fitInset = { left: opts.fitInset?.left ?? 0, right: opts.fitInset?.right ?? 0 };
     this._fitCur = null; // the framing drawn: { target, d }, easing toward the pose's
     // The studio look: the product on the page colour, rig turning with the camera, shadow-only floor.
     this.studio = STUDIO_THEMES[opts.studio] ? opts.studio : null;
@@ -1658,6 +1660,7 @@ class Viewer {
 
   // Target and distance that fit `pts` in the frustum looking along `f` (unit) with right `r` and up `u`.
   _fitPoints(pts, f, r, u, tan, aspect) {
+    if (this.fitInset.left || this.fitInset.right) return this._fitBand(pts, f, r, u, tan, aspect);
     const k = 1 - 2 * this.fitMargin;
     const tx = tan * aspect * k;
     const ty = tan * k;
@@ -1690,6 +1693,48 @@ class Viewer {
     return { target, d };
   }
 
+  // As _fitPoints, inside a horizontal band: the frame less the insets, less the margin on each side.
+  _fitBand(pts, f, r, u, tan, aspect) {
+    const k = 1 - 2 * this.fitMargin;
+    const ty = tan * k;
+    // The band as x/z.
+    const W = this.canvas.clientWidth || 1;
+    const a = tan * aspect;
+    const bandLo = -a * (1 - (2 * this.fitInset.left) / W) + a * (1 - k);
+    const bandHi = a * (1 - (2 * this.fitInset.right) / W) - a * (1 - k);
+    const h = Math.max(1e-3, (bandHi - bandLo) / 2);
+    const xc = (bandLo + bandHi) / 2;
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    for (const p of pts) for (let i = 0; i < 3; i++) (lo[i] = Math.min(lo[i], p[i])), (hi[i] = Math.max(hi[i], p[i]));
+    let target = scale(add(lo, hi), 0.5);
+    let d = 0;
+    // A symmetric fit to start, then rounds that slide the camera so the projected extents sit in the middle of
+    // the band and scale the distance so they fill it; the band can sit off to one side of the frame.
+    for (const p of pts) {
+      const v = sub(p, target);
+      const z = dot(v, f);
+      d = Math.max(d, Math.abs(dot(v, r)) / h - z, Math.abs(dot(v, u)) / ty - z);
+    }
+    target = sub(target, scale(r, xc * d));
+    for (let round = 0; round < 6; round++) {
+      const eye = sub(target, scale(f, d));
+      let [x0, x1, y0, y1] = [Infinity, -Infinity, Infinity, -Infinity];
+      for (const p of pts) {
+        const v = sub(p, eye);
+        const z = Math.max(1e-3, dot(v, f));
+        const x = dot(v, r) / z;
+        const y = dot(v, u) / z;
+        (x0 = Math.min(x0, x)), (x1 = Math.max(x1, x)), (y0 = Math.min(y0, y)), (y1 = Math.max(y1, y));
+      }
+      target = add(target, add(scale(r, ((x0 + x1) / 2 - xc) * d), scale(u, ((y0 + y1) / 2) * d)));
+      const k2 = Math.max((x1 - x0) / 2 / h, (y1 - y0) / 2 / ty);
+      // The last rounds only back off, so what's drawn never clips.
+      d *= round < 4 ? k2 : Math.max(1, k2 * 1.01);
+    }
+    return { target, d };
+  }
+
   // The 'product' fit's goal, at true scale when setFitScale asks for it: every reference arm posed alike and
   // fitted together, and a set scale as a floor on the distance. Either way the shown arm never clips.
   _lockedFit(f, r, u, tan, aspect) {
@@ -1710,6 +1755,14 @@ class Viewer {
       this._applyCamera();
       this._invalidate();
     });
+  }
+
+  /** CSS px at the canvas's sides the 'product' fit keeps the arm out of: `{ left, right }`. */
+  setFitInset(inset = {}) {
+    if (this.dead) return;
+    this.fitInset = { left: inset.left ?? 0, right: inset.right ?? 0 };
+    this._fitKick();
+    this._invalidate();
   }
 
   setFit(mode) {
@@ -2193,6 +2246,7 @@ export async function createViewer(canvas, opts = {}) {
     setView: (az, el) => v.setView(az, el),
     setJoint: (name, degrees) => v.setJoint(name, degrees),
     setFit: (mode) => v.setFit(mode),
+    setFitInset: (inset) => v.setFitInset(inset),
     getPose: () => v.getPose(),
     play: (name) => v.play(name),
     setStudio: (theme) => v.setStudio(theme),
