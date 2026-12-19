@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@vcad/viewer: an arm on a body (Rose)</title>
+<style>
+  body { margin: 0; background: #0b0907; color: #d8d2c8; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #stage { display: block; width: 100%; height: 78vh; }
+  header { display: flex; gap: 12px; align-items: center; padding: 10px 14px; }
+  button { font: inherit; background: #1d1a16; color: inherit; border: 1px solid #3a342c; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+  button:disabled { opacity: 0.4; cursor: default; }
+  #step { color: #ff8a3d; }
+  pre { margin: 0; padding: 8px 14px; max-height: 16vh; overflow: auto; color: #a39b8f; }
+</style>
+</head>
+<body>
+<header>
+  <button id="on" disabled>onto Rose</button>
+  <button id="off" disabled>back to the bench</button>
+  <span>step: <span id="step">loading</span></span>
+</header>
+<canvas id="stage"></canvas>
+<pre id="log"></pre>
+<script type="module">
+  // "Built for our humanoid": Rose's body is the primary scene (a static bake, see scripts/bake_static.mjs) and a
+  // Lymb Pro, added with addArm, stands on the floor beside her. placeArm flies it onto her left shoulder mount
+  // (scene.json "mounts") and back. Only the createViewer object is used.
+  // Flags: ?scene= (body), ?arm= (arm scene), ?mount= (default shoulder_l), ?ms= (flight, default 2600), ?dark,
+  // ?noraster, ?auto (fly on load).
+  import { supported, createViewer } from '../dist/viewer.js';
+
+  const q = new URLSearchParams(location.search);
+  const body = q.get('scene') ?? '../scenes/rose/scene.json';
+  const armScene = q.get('arm') ?? '../scenes/lymb/pro/scene.json';
+  const mount = q.get('mount') ?? 'shoulder_l';
+  const MS = +(q.get('ms') ?? 2600);
+  const logEl = document.getElementById('log');
+  const stepEl = document.getElementById('step');
+  const log = (...a) => {
+    const line = a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ');
+    console.log(line);
+    logEl.textContent += line + '\n';
+    logEl.scrollTop = logEl.scrollHeight;
+  };
+  window.__rose = {};
+  if (!(await supported())) {
+    stepEl.textContent = 'no WebGPU';
+    throw new Error('no WebGPU');
+  }
+
+  const v = await createViewer(document.getElementById('stage'), {
+    scene: body, studio: q.has('dark') ? 'dark' : 'light', fit: 'product', raster: !q.has('noraster'),
+  });
+  window.__viewer = v;
+  v.on('error', (e) => log('error', e.message));
+  await new Promise((r) => v.on('ready', r));
+
+  // On the floor beside her, facing her side; this is where "back to the bench" returns it.
+  const BENCH = { at: [120, 620, 0], yaw: -90 };
+  log('addArm', await v.addArm('lymb', armScene, { ...BENCH, tool: 'gryp' }));
+  const benchJoints = v.getPose({ arm: 'lymb' }).joints;
+  log('mount', mount, v.bodyMount('main', mount));
+  v.setView(-35, 10);
+
+  const on = document.getElementById('on');
+  const off = document.getElementById('off');
+  const fly = async (place, opts, label) => {
+    on.disabled = off.disabled = true;
+    stepEl.textContent = label;
+    const ok = await v.placeArm('lymb', place, { ms: MS, ...opts });
+    log(label, ok, v.getPose({ arm: 'lymb' }).place);
+    stepEl.textContent = ok ? `${label}: done` : `${label}: failed`;
+    window.__rose.at = place.mount ?? 'bench';
+    on.disabled = window.__rose.at !== 'bench';
+    off.disabled = !on.disabled;
+    return ok;
+  };
+  // The arm's own pedestal stays on the bench side: a shoulder mount takes the arm from J1 up.
+  const flyOn = () => fly({ mount }, { lift: 360, hide: ['base', 'base-J1'] }, 'onto Rose');
+  const flyOff = () => fly(BENCH, { lift: 360, joints: benchJoints }, 'back to the bench');
+  on.onclick = flyOn;
+  off.onclick = flyOff;
+  on.disabled = false;
+  stepEl.textContent = 'on the bench';
+  window.__rose.ready = true;
+  if (q.has('auto')) await flyOn();
+</script>
+</body>
+</html>

@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@vcad/viewer: two arms (use as a pair)</title>
+<style>
+  body { margin: 0; background: #0b0907; color: #d8d2c8; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #stage { display: block; width: 100%; height: 72vh; }
+  header { display: flex; gap: 12px; align-items: center; padding: 10px 14px; }
+  button { font: inherit; background: #1d1a16; color: inherit; border: 1px solid #3a342c; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+  #step { color: #ff8a3d; }
+  pre { margin: 0; padding: 8px 14px; max-height: 22vh; overflow: auto; color: #a39b8f; }
+</style>
+</head>
+<body>
+<header>
+  <button id="run">run again</button>
+  <span>step: <span id="step">loading</span></span>
+</header>
+<canvas id="stage"></canvas>
+<pre id="log"></pre>
+<script type="module">
+  // "Use as a pair": two Lymb Pros facing across a bench. The primary (gryp) picks a can off the bench and holds it
+  // up between them; the second (knub), added with addArm, works on its top. Only the createViewer object is used.
+  // Flags: ?d= (mm between the bases, default 880), ?light, ?noraster (trace motion, to check the packed BVH).
+  import { supported, createViewer } from '../dist/viewer.js';
+
+  const q = new URLSearchParams(location.search);
+  const scene = q.get('scene') ?? '../scenes/lymb/pro/scene.json';
+  const logEl = document.getElementById('log');
+  const stepEl = document.getElementById('step');
+  const log = (...a) => {
+    const line = a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ');
+    console.log(line);
+    logEl.textContent += line + '\n';
+    logEl.scrollTop = logEl.scrollHeight;
+  };
+  window.__duet = { checks: {} };
+
+  if (!(await supported())) {
+    stepEl.textContent = 'no WebGPU';
+    throw new Error('no WebGPU');
+  }
+  const v = await createViewer(document.getElementById('stage'), {
+    scene, tool: 'gryp', studio: q.has('light') ? 'light' : 'dark', fit: 'product', raster: !q.has('noraster'),
+  });
+  window.__viewer = v;
+  v.on('error', (e) => log('error', e.message));
+  await new Promise((r) => v.on('ready', r));
+
+  const D = +(q.get('d') ?? 880);
+  // The second arm: the same scene, its base D mm along +x, turned to face the first.
+  const added = await v.addArm('b', scene, { at: [D, 0, 0], yaw: 180, tool: 'knub' });
+  log('addArm b', added, v.getArms());
+  v.setBench(true);
+  v.setView(-62, 18);
+
+  const ease = (t) => 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, Math.max(0, t)));
+  const frame = () => new Promise(requestAnimationFrame);
+  const r1 = (a) => a.map((x) => +x.toFixed(1));
+  const step = (s) => {
+    stepEl.textContent = s;
+    log('--', s);
+  };
+  // Joints of one arm eased to `to` (degrees, the jaw in mm).
+  async function tween(to, ms, arm) {
+    const from = v.getPose({ arm }).joints;
+    const t0 = performance.now();
+    for (;;) {
+      const k = ease((performance.now() - t0) / ms);
+      for (const [name, deg] of Object.entries(to)) v.setJoint(name, from[name] + (deg - from[name]) * k, { arm });
+      if (k >= 1) return;
+      await frame();
+    }
+  }
+  async function move(p, ms, arm, axis) {
+    const ok = await v.moveTool(p, { ms, arm, axis: axis ?? v.toolPose({ arm }).axis });
+    if (!ok) throw new Error(`moveTool ${arm ?? 'main'} ${JSON.stringify(r1(p))} failed`);
+  }
+  // A straight move where the arm can make one; else the same end pose reached in joint space (the tool's axis held
+  // at both ends, the path a curve).
+  async function go(p, ms, arm) {
+    const axis = v.toolPose({ arm }).axis;
+    if (await v.moveTool(p, { ms, arm, axis })) return;
+    log(`(${arm ?? 'main'}: no straight line to ${JSON.stringify(r1(p))}; joint move)`);
+    await reach(arm, p, axis, undefined, ms);
+  }
+  async function reach(arm, p, axis, from, ms) {
+    const s = v.solveTool(p, { arm, axis, from });
+    log(`solve ${arm ?? 'main'}`, { at: r1(p), error: +s.error.toFixed(2), tilt: +s.tilt.toFixed(2) });
+    if (s.error > 1 || s.tilt > 0.5) throw new Error(`${arm ?? 'main'} cannot reach ${JSON.stringify(r1(p))}`);
+    await tween(s.joints, ms, arm);
+  }
+
+  const homeA = v.getPose().joints;
+  const homeB = v.getPose({ arm: 'b' }).joints;
+  // The can on the bench in front of the first arm; picked as demo/pick.html picks the mug.
+  const R = 480;
+  const B = (-40 * Math.PI) / 180;
+  const AT = [R * Math.cos(B), R * Math.sin(B)];
+  const TILT = (30 * Math.PI) / 180;
+  const AXIS = [Math.sin(TILT) * Math.cos(B), Math.sin(TILT) * Math.sin(B), -Math.cos(TILT)];
+  const B_AXIS = [-0.7071, 0, -0.7071]; // the knub leans in, toward the first arm
+  const GRIP_Z = 70; // the can: Ø66 x 122
+  // Where it is held up for the second arm: between the bases, a little toward the first.
+  const HOLD = [D * 0.5, -100, 220]; // half way: inside both arms' reach
+
+  async function run() {
+    v.releaseProp();
+    v.placeProp('can', null);
+    step('home');
+    await Promise.all([tween({ ...homeA, jaw: 80 }, 900), tween(homeB, 900, 'b')]);
+
+    step('approach');
+    await reach(undefined, [AT[0], AT[1], GRIP_Z + 90], AXIS, { ...homeA, J7: homeA.J7 + 90 }, 1400);
+    const j = v.toolPose().slides.jaw;
+    v.placeProp('can', { at: AT, yaw: (Math.atan2(j[1], j[0]) * 180) / Math.PI - 90 });
+    await tween({ jaw: 92 }, 500);
+    step('down');
+    await move([AT[0], AT[1], GRIP_Z], 1000);
+    step('grip');
+    await tween({ jaw: 66 }, 600);
+    window.__duet.checks.grab = v.grabProp('can');
+    step('lift and hold it up');
+    await go([AT[0], AT[1], HOLD[2]], 1000);
+    await go(HOLD, 1600);
+    const held = v.propPose('can').position;
+    log('held', { can: r1(held) });
+
+    step('second arm: over the can');
+    const top = [held[0], held[1], held[2] + 122];
+    await reach('b', [top[0], top[1], top[2] + 60], B_AXIS, homeB, 1600);
+    step('second arm: work');
+    for (let k = 0; k < 3; k++) {
+      await move([top[0], top[1], top[2] + 4], 500, 'b');
+      await move([top[0] + (k - 1) * 12, top[1], top[2] + 30], 450, 'b');
+    }
+    await move([top[0], top[1], top[2] + 80], 600, 'b');
+    window.__duet.checks.b = v.toolPose({ arm: 'b' });
+
+    if (q.get('stop') === 'work') { window.__duet.paused = true; return; }
+    step('second arm: home');
+    await tween(homeB, 1300, 'b');
+    step('set it back');
+    await go([AT[0], AT[1], HOLD[2]], 1500);
+    await go([AT[0], AT[1], GRIP_Z], 1100);
+    v.releaseProp();
+    await tween({ jaw: 92 }, 400);
+    await move([AT[0], AT[1], GRIP_Z + 90], 700);
+    await tween({ ...homeA, jaw: 80 }, 1300);
+    step('done');
+    window.__duet.done = true;
+  }
+
+  document.getElementById('run').onclick = () => run().catch((e) => log('ERROR', String(e)));
+  await run().catch((e) => {
+    log('ERROR', String(e));
+    window.__duet.error = String(e);
+  });
+</script>
+</body>
+</html>
