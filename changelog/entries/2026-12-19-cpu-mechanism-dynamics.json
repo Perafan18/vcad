@@ -1,0 +1,10 @@
+{
+  "id": "2026-12-19-cpu-mechanism-dynamics",
+  "version": "0.11.0",
+  "date": "2026-12-19",
+  "category": "feat",
+  "title": "CPU physics transmits loads through gear trains",
+  "summary": "The Rust physics API now couples scalar joints under load and supports tunable backlash, springs, damping, dry friction and per-instance ground friction.",
+  "features": ["physics", "assemblies", "gears"],
+  "mcpTools": []
+}
