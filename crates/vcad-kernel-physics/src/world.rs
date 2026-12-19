@@ -1,6 +1,7 @@
 //! Physics world management using phyz.
 
 mod mechanism;
+pub use mechanism::JointDynamics;
 
 use std::collections::HashMap;
 
@@ -1539,19 +1540,22 @@ impl PhysicsWorld {
 
     /// Scale a joint's dry-friction loss (and viscous damping) by `scale`.
     ///
-    /// Both enter the dynamics through phyz's passive-force path
-    /// (`Joint::passive_force` inside ABA's generalized forces).
-    ///
-    /// TODO(contact): once the contact ground-plane task lands, surface
-    /// (foot-ground) friction should be randomized here too — this seam only
-    /// covers *joint* friction because `PhysicsWorld` currently runs a
-    /// contact-free articulated rollout.
+    /// This affects phyz joint losses and the passive losses set with
+    /// [`Self::set_joint_dynamics`]. Ground contact is separate.
     pub fn scale_joint_friction(&mut self, joint_id: &str, scale: f64) {
+        if !scale.is_finite() || scale < 0. {
+            return;
+        }
         let Some(&body_idx) = self.joint_to_index.get(joint_id) else {
             return;
         };
         let joint_idx = self.model.bodies[body_idx].joint_idx;
         let joint = &mut self.model.joints[joint_idx];
+        // Fixed joints can share their starting offset with the next axis.
+        if joint.ndof() == 1 {
+            self.mechanism
+                .scale_losses(self.model.v_offsets[joint_idx], scale);
+        }
         joint.friction_loss *= scale;
         joint.damping *= scale;
     }

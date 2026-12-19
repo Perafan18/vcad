@@ -1,7 +1,7 @@
 //! CPU mechanism tests. Only one motor drives the gear pair.
 use serde_json::json;
 use vcad_ir::{Document, JointKind, Vec3};
-use vcad_kernel_physics::PhysicsWorld;
+use vcad_kernel_physics::{JointDynamics, PhysicsWorld};
 
 fn gears() -> Document {
     let gear = |id, teeth| {
@@ -159,5 +159,253 @@ fn invalid_couplings_are_reported_at_construction() {
     }
     let mut doc = gears();
     doc.joints.as_mut().unwrap()[1].kind = JointKind::Fixed;
+    assert!(PhysicsWorld::from_document(&doc).is_err());
+}
+
+fn gap(w: &PhysicsWorld) -> f64 {
+    let s = w.get_joint_states();
+    (s["wheel"].position + 0.5 * s["crank"].position - 355.5).to_radians()
+}
+
+#[test]
+fn backlash_crosses_both_flanks_and_releases_on_reversal() {
+    let mut w = world(&gears());
+    w.set_joint_dynamics(
+        "wheel",
+        JointDynamics {
+            backlash: 0.02_f64.to_degrees(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    w.set_joint_velocity_raw("crank", &[2.]);
+    for _ in 0..5 {
+        w.step(0.001);
+    }
+    near(gap(&w), 0.005);
+    near(w.get_joint_states()["wheel"].velocity, 0.);
+    for _ in 0..20 {
+        w.step(0.001);
+    }
+    near(gap(&w), 0.01);
+    assert!(w.get_joint_states()["wheel"].velocity < 0.);
+    // Starting on one flank, reversal must traverse the full clearance.
+    w.set_joint_velocity_raw("crank", &[-2.]);
+    w.set_joint_velocity_raw("wheel", &[0.]);
+    for _ in 0..15 {
+        w.step(0.001);
+    }
+    near(gap(&w), -0.005);
+    near(w.get_joint_states()["wheel"].velocity, 0.);
+    for _ in 0..10 {
+        w.step(0.001);
+    }
+    near(gap(&w), -0.01);
+    assert!(w.get_joint_states()["wheel"].velocity > 0.);
+}
+
+#[test]
+fn brake_on_follower_stalls_then_slips_and_stops_without_reversing() {
+    let mut w = world(&gears());
+    w.set_joint_dynamics(
+        "wheel",
+        JointDynamics {
+            dry_friction: 0.02,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    w.apply_joint_torque("crank", 0.009);
+    for _ in 0..50 {
+        w.step(0.001);
+    }
+    near(w.get_joint_states()["crank"].velocity, 0.);
+    w.apply_joint_torque("crank", 0.011);
+    w.step(0.001);
+    assert!(w.get_joint_states()["crank"].velocity > 0.);
+    w.apply_joint_torque("crank", 0.);
+    w.step(0.001);
+    near(w.get_joint_states()["crank"].velocity, 0.);
+    near(gap(&w), 0.);
+    w.scale_joint_friction("wheel", 0.);
+    w.apply_joint_torque("crank", -0.009);
+    w.step(0.001);
+    assert!(w.get_joint_states()["crank"].velocity < 0.);
+}
+
+#[test]
+fn stiff_output_spring_reaches_static_balance_and_returns_after_unloading() {
+    for dt in [0.001, 0.005] {
+        let mut w = world(&gears());
+        w.set_joint_dynamics(
+            "wheel",
+            JointDynamics {
+                rest_position: 355.5,
+                stiffness: 10.,
+                damping: 0.02,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        w.apply_joint_torque("crank", 0.01);
+        for _ in 0..200 {
+            w.step(dt);
+        }
+        // k_eff = (1/2)^2 k. A torque of 0.01 Nm produces 0.004 rad.
+        near(w.get_joint_states()["crank"].position.to_radians(), 0.004);
+        near(gap(&w), 0.);
+        w.apply_joint_torque("crank", 0.);
+        for _ in 0..200 {
+            w.step(dt);
+        }
+        near(w.get_joint_states()["crank"].position, 0.);
+    }
+}
+
+#[test]
+fn follower_stop_also_stops_the_crank() {
+    let mut doc = gears();
+    if let JointKind::Revolute { limits, .. } = &mut doc.joints.as_mut().unwrap()[0].kind {
+        *limits = Some((350., 360.));
+    }
+    let mut w = world(&doc);
+    w.set_joint_velocity("crank", 90.);
+    for _ in 0..1000 {
+        w.step(0.001);
+    }
+    let s = w.get_joint_states();
+    near(s["wheel"].position, 350.);
+    near(s["crank"].position, 11.);
+    near(s["crank"].velocity, 0.);
+}
+
+#[test]
+fn uncoupled_slider_spring_uses_mm_for_rest_and_si_for_force() {
+    let mut doc = gears();
+    let slider = &mut doc.joints.as_mut().unwrap()[0];
+    slider.coupling = None;
+    slider.kind = JointKind::Slider {
+        axis: Vec3::new(1., 0., 0.),
+        limits: None,
+        effort_limit: None,
+        velocity_limit: None,
+    };
+    let mut w = world(&doc);
+    w.set_joint_dynamics(
+        "wheel",
+        JointDynamics {
+            stiffness: 100.,
+            damping: 3.,
+            rest_position: 10.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    w.apply_joint_torque("wheel", 1.);
+    for _ in 0..2000 {
+        w.step(0.001);
+    }
+    near(w.get_joint_states()["wheel"].position, 20.);
+    near(w.get_joint_states()["crank"].position, 0.);
+}
+
+#[test]
+fn invalid_or_misplaced_passive_settings_fail() {
+    let mut w = world(&gears());
+    for p in [
+        JointDynamics {
+            stiffness: -1.,
+            ..Default::default()
+        },
+        JointDynamics {
+            damping: f64::NAN,
+            ..Default::default()
+        },
+        JointDynamics {
+            rest_position: f64::INFINITY,
+            ..Default::default()
+        },
+        JointDynamics {
+            dry_friction: -1.,
+            ..Default::default()
+        },
+        JointDynamics {
+            backlash: 1.,
+            ..Default::default()
+        },
+    ] {
+        assert!(w.set_joint_dynamics("crank", p).is_err());
+    }
+    assert!(w.set_joint_dynamics("missing", Default::default()).is_err());
+}
+
+#[test]
+fn a_locked_wheel_leaves_only_the_free_play_at_the_crank() {
+    let mut doc = gears();
+    if let JointKind::Revolute { limits, .. } = &mut doc.joints.as_mut().unwrap()[0].kind {
+        *limits = Some((355.5, 355.5));
+    }
+    let mut w = world(&doc);
+    w.set_joint_dynamics(
+        "wheel",
+        JointDynamics {
+            backlash: 2.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for direction in [1., -1.] {
+        w.apply_joint_torque("crank", 0.005 * direction);
+        for _ in 0..200 {
+            w.step(0.0001);
+        }
+        let s = w.get_joint_states();
+        near(s["crank"].position, 2. * direction);
+        near(s["crank"].velocity, 0.);
+        near(s["wheel"].position, 355.5);
+    }
+}
+
+#[test]
+fn finite_brake_slips_on_impact_then_holds_a_static_load() {
+    let mut w = world(&gears());
+    w.set_joint_dynamics(
+        "wheel",
+        JointDynamics {
+            dry_friction: 0.02,
+            backlash: 2.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // The crank builds up kinetic energy across 2 degrees of free travel.
+    // Inelastic engagement retains I1 / (I1 + r² I2) of that energy.
+    // The net braking torque then equals the original accelerating torque,
+    // so the extra travel is that fraction of the original travel.
+    let mass = phyz::rigid::crba(w.model(), w.phyz_state());
+    let (_, a, ..) = w.joint_addressing("crank").unwrap();
+    let (_, b, ..) = w.joint_addressing("wheel").unwrap();
+    let extra = 2. * mass[(a, a)] / (mass[(a, a)] + 0.25 * mass[(b, b)]);
+    w.apply_joint_torque("crank", 0.005);
+    for _ in 0..10000 {
+        w.step(0.000001);
+    }
+    let s = w.get_joint_states();
+    near(gap(&w).to_degrees(), 1.);
+    near(s["crank"].velocity, 0.);
+    near(s["wheel"].velocity, 0.);
+    let actual = s["crank"].position - 2.;
+    assert!(
+        (actual - extra).abs() < 0.01 * extra,
+        "slip {actual} vs {extra}"
+    );
+}
+
+#[test]
+fn inconsistent_initial_phase_and_stops_are_rejected() {
+    let mut doc = gears();
+    if let JointKind::Revolute { limits, .. } = &mut doc.joints.as_mut().unwrap()[0].kind {
+        *limits = Some((-10., 10.));
+    }
     assert!(PhysicsWorld::from_document(&doc).is_err());
 }
