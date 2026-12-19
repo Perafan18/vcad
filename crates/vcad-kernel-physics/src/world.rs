@@ -1,5 +1,7 @@
 //! Physics world management using phyz.
 
+mod mechanism;
+
 use std::collections::HashMap;
 
 use phyz::aba_with_external_forces;
@@ -136,6 +138,9 @@ pub struct JointState {
 
 /// Physics simulation world.
 pub struct PhysicsWorld {
+    // Scalar constraints solved by the CPU step, outside phyz's joint tree.
+    mechanism: mechanism::Mechanism,
+
     // phyz components
     model: Model,
     state: State,
@@ -244,6 +249,8 @@ impl PhysicsWorld {
     /// Create a new physics world from a vcad Document.
     ///
     /// The document must have assembly data (instances and joints).
+    /// Scalar joint couplings set the initial pose and transmit loads in
+    /// [`Self::step`]. Missing drivers, cycles and non-scalar links are errors.
     pub fn from_document(doc: &Document) -> Result<Self, PhysicsError> {
         Self::from_document_with_colliders(doc, ColliderStrategy::ConvexHull)
     }
@@ -668,6 +675,7 @@ impl PhysicsWorld {
         }
 
         let mut world = Self {
+            mechanism: mechanism::Mechanism::default(),
             model,
             state,
             motors: HashMap::new(),
@@ -710,6 +718,8 @@ impl PhysicsWorld {
             }
         }
 
+        world.bind_couplings(joints)?;
+
         // Run initial FK
         world.refresh_kinematics();
 
@@ -721,8 +731,8 @@ impl PhysicsWorld {
     ///
     /// This is the seam batched backends build on: clone it into a
     /// `phyz_gpu::GpuBatchSimulator` or a `phyz_env::BatchEnv` and every
-    /// environment inherits exactly the physics this world runs, instead of a
-    /// re-derived approximation. (An earlier GPU pipeline rebuilt the model
+    /// environment shares the same tree. CPU-only mechanism constraints
+    /// live outside the exported model. (An earlier GPU pipeline rebuilt the model
     /// from the document with density-guessed box inertias; keeping a single
     /// builder is the fix.)
     pub fn model(&self) -> &Model {
@@ -880,6 +890,9 @@ impl PhysicsWorld {
                 // v' = v_free + M⁻¹ Jᵀ f.
                 self.state.v = &free_v + &asm.velocity_delta(&impulses);
             }
+
+            // Project the actual post-contact velocity before integrating q.
+            self.solve_mechanism(dt);
 
             // Velocity is already updated; integrate positions only. Do NOT
             // hand-roll `q += v·dt` here: q and v use different
