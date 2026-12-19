@@ -3,6 +3,7 @@
 mod mechanism;
 pub use mechanism::JointDynamics;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use phyz::aba_with_external_forces;
@@ -772,7 +773,8 @@ impl PhysicsWorld {
     }
 
     /// Override the Coulomb coefficient for one instance against the CPU
-    /// ground plane. Pass `None` to resume using [`GroundConfig::friction`].
+    /// ground plane. Pass `None` to inherit the body's phyz material again,
+    /// falling back to [`GroundConfig::friction`] when it has none.
     /// This does not enable the ground or affect joint friction.
     pub fn set_instance_ground_friction(
         &mut self,
@@ -799,20 +801,57 @@ impl PhysicsWorld {
         self.ground
     }
 
+    fn ground_materials<'a>(&self, scene: &'a ContactMaterial) -> Cow<'a, [ContactMaterial]> {
+        if self.ground_friction.is_empty() && self.model.bodies.iter().all(|b| b.material.is_none())
+        {
+            return Cow::Borrowed(std::slice::from_ref(scene));
+        }
+        // Let phyz inherit complete materials. Only the plane's friction
+        // changes here: mutating Body::material would affect every contact.
+        let mut materials = self.model.contact_materials(scene);
+        for (&body, &mu) in &self.ground_friction {
+            materials[body].friction = mu;
+        }
+        Cow::Owned(materials)
+    }
+
     /// Step the physics simulation by dt seconds.
     ///
     /// With the ground enabled ([`Self::set_ground`]) the step is
-    /// FK → ground contact detection → ABA → convex contact solve at the
-    /// velocity level → joint-aware semi-implicit Euler, mirroring phyz's
-    /// `Simulator::step_with_contacts`. The velocity-level impulse solve
-    /// (rather than a penalty force) keeps the explicit integrator stable at
-    /// gym timesteps: contact can only remove approach velocity, never
-    /// inject energy.
+    /// FK → ground detection → ABA → contact impulses → mechanism
+    /// constraints → joint-aware semi-implicit Euler.
+    ///
+    /// Reports rejected steps on stderr. Use [`Self::try_step`] to handle
+    /// errors programmatically.
     pub fn step(&mut self, dt: f32) {
-        // Temporarily set the model timestep
-        let original_dt = self.model.dt;
-        self.model.dt = dt as f64;
+        if let Err(err) = self.try_step(dt) {
+            eprintln!("vcad-physics: rejected step: {err}");
+        }
+    }
 
+    /// Advance by a finite, positive number of seconds. On a failed mechanism
+    /// solve, keep the previous state, clock and contact observations.
+    pub fn try_step(&mut self, dt: f32) -> Result<(), PhysicsError> {
+        if !dt.is_finite() || dt <= 0. {
+            return Err(PhysicsError::InvalidTimestep(dt));
+        }
+        // Only mechanisms can fail after the free/contact step. Keep the
+        // ordinary path free of state and sensor snapshots.
+        let checkpoint = self
+            .mechanism
+            .is_active()
+            .then(|| (self.state.clone(), self.body_contacts.clone()));
+        let original_dt = std::mem::replace(&mut self.model.dt, f64::from(dt));
+        let result = self.advance();
+        self.model.dt = original_dt;
+        if let (Err(_), Some((state, contacts))) = (&result, checkpoint) {
+            self.state = state;
+            self.body_contacts = contacts;
+        }
+        result
+    }
+
+    fn advance(&mut self) -> Result<(), PhysicsError> {
         // Apply PD motor torques to state.ctrl
         self.apply_motor_torques();
 
@@ -853,18 +892,7 @@ impl PhysicsWorld {
                     restitution: self.ground.restitution,
                     ..ContactMaterial::default()
                 };
-                // phyz indexes this slice by body. Preserve the shared,
-                // allocation-free material when no overrides are in use.
-                let mut per_body;
-                let materials = if self.ground_friction.is_empty() {
-                    std::slice::from_ref(&material)
-                } else {
-                    per_body = vec![material; self.model.bodies.len()];
-                    for (&body, &mu) in &self.ground_friction {
-                        per_body[body].friction = mu;
-                    }
-                    per_body.as_slice()
-                };
+                let materials = self.ground_materials(&material);
                 let config = ContactSolverConfig::simulation();
                 // Position stabilization is phyz's job now: `assemble` takes
                 // `dt` and applies the MuJoCo-style solref bias from each
@@ -876,7 +904,7 @@ impl PhysicsWorld {
                     &self.model,
                     &self.state,
                     &contacts,
-                    materials,
+                    &materials,
                     &free_v,
                     dt,
                     &config,
@@ -931,7 +959,7 @@ impl PhysicsWorld {
             }
 
             // Project the actual post-contact velocity before integrating q.
-            self.solve_mechanism(dt);
+            self.solve_mechanism(dt)?;
 
             // Velocity is already updated; integrate positions only. Do NOT
             // hand-roll `q += v·dt` here: q and v use different
@@ -944,6 +972,17 @@ impl PhysicsWorld {
             let zero_qdd = vec![0.0; nv];
             phyz::rigid::semi_implicit_euler(&self.model, &mut self.state, &zero_qdd, dt);
 
+            if self.mechanism.is_active()
+                && !self
+                    .state
+                    .q
+                    .as_slice()
+                    .iter()
+                    .chain(self.state.v.as_slice())
+                    .all(|x| x.is_finite())
+            {
+                return Err(PhysicsError::MechanismSolve("non-finite integrated state"));
+            }
             self.enforce_joint_limits();
 
             // Publish the new body poses. Dropping this result left
@@ -955,7 +994,7 @@ impl PhysicsWorld {
             self.refresh_kinematics();
         }
 
-        self.model.dt = original_dt;
+        Ok(())
     }
 
     /// Adopt an externally produced state — a GPU batch readback — and
@@ -2435,6 +2474,37 @@ mod tests {
 
         assert_eq!(world.instance_ids().len(), 2);
         assert_eq!(world.joint_ids().len(), 1);
+    }
+
+    #[test]
+    fn ground_override_only_replaces_friction_on_the_selected_material() {
+        let mut w = PhysicsWorld::from_document(&create_test_document()).unwrap();
+        let scene = ContactMaterial {
+            friction: 0.8,
+            restitution: 0.25,
+            ..Default::default()
+        };
+        assert!(matches!(w.ground_materials(&scene), Cow::Borrowed(_)));
+        let arm = w.instance_to_body["arm_inst"];
+        let base = w.instance_to_body["base_inst"];
+        assert!(w.model.set_body_material(
+            "arm_inst",
+            ContactMaterial {
+                friction: 0.6,
+                restitution: 0.4,
+                ..Default::default()
+            }
+        ));
+        w.set_instance_ground_friction("arm_inst", Some(0.))
+            .unwrap();
+        let materials = w.ground_materials(&scene);
+        assert_eq!(materials[arm].friction, 0.);
+        assert_eq!(materials[arm].restitution, 0.4);
+        assert_eq!(materials[base].friction, scene.friction);
+        assert_eq!(materials[base].restitution, scene.restitution);
+        assert_eq!(w.model.bodies[arm].material.as_ref().unwrap().friction, 0.6);
+        w.set_instance_ground_friction("arm_inst", None).unwrap();
+        assert_eq!(w.ground_materials(&scene)[arm].friction, 0.6);
     }
 
     /// `perturb_joint_state` must move every DOF. Writing only `q[offset]`

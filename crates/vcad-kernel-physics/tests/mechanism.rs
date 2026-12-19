@@ -1,7 +1,7 @@
 //! CPU mechanism tests. Only one motor drives the gear pair.
 use serde_json::json;
 use vcad_ir::{Document, JointKind, Vec3};
-use vcad_kernel_physics::{JointDynamics, PhysicsWorld};
+use vcad_kernel_physics::{JointDynamics, PhysicsError, PhysicsWorld};
 
 fn gears() -> Document {
     let gear = |id, teeth| {
@@ -52,7 +52,7 @@ fn gear_ratio_phase_and_reversal_at_two_timesteps() {
         for speed in [180., -180.] {
             w.set_joint_velocity("crank", speed);
             for _ in 0..n {
-                w.step(4. / n as f32);
+                w.try_step(4. / n as f32).unwrap();
             }
             let s = w.get_joint_states();
             near(s["crank"].velocity, speed);
@@ -70,11 +70,11 @@ fn load_reflects_to_the_crank_and_the_wheel_can_backdrive() {
     w.apply_joint_torque("crank", 0.01);
     w.apply_joint_torque("wheel", 0.02);
     for _ in 0..100 {
-        w.step(0.001);
+        w.try_step(0.001).unwrap();
     }
     near(w.get_joint_states()["crank"].velocity, 0.);
     w.apply_joint_torque("crank", 0.);
-    w.step(0.001);
+    w.try_step(0.001).unwrap();
     let s = w.get_joint_states();
     assert!(s["crank"].velocity < 0.);
     near(s["wheel"].velocity, -0.5 * s["crank"].velocity);
@@ -95,7 +95,7 @@ fn rack_ratio_is_mm_per_degree_even_when_follower_is_listed_first() {
     let mut w = world(&doc);
     near(w.get_joint_states()["wheel"].position, 2.);
     w.apply_joint_torque("crank", 0.001);
-    w.step(0.001);
+    w.try_step(0.001).unwrap();
     let s = w.get_joint_states();
     assert!(s["crank"].velocity > 0.);
     near(s["wheel"].velocity, -0.5 * s["crank"].velocity);
@@ -111,7 +111,7 @@ fn acceleration_includes_the_followers_reflected_inertia() {
     let (_, b, ..) = w.joint_addressing("wheel").unwrap();
     let dt = 0.001_f32;
     w.apply_joint_torque("crank", 1e-4);
-    w.step(dt);
+    w.try_step(dt).unwrap();
     let expected = 1e-4 * f64::from(dt) / (mass[(a, a)] + 0.25 * mass[(b, b)]);
     near(w.get_joint_velocity_raw("crank").unwrap()[0], expected);
 }
@@ -138,7 +138,7 @@ fn train_preserves_both_meshes_under_load_from_last_wheel() {
     near(w.get_joint_states()["third"].position, 9.);
     w.apply_joint_torque("third", 1e-4);
     for _ in 0..100 {
-        w.step(0.001);
+        w.try_step(0.001).unwrap();
     }
     let s = w.get_joint_states();
     assert!(s["crank"].velocity > 0.);
@@ -168,6 +168,90 @@ fn gap(w: &PhysicsWorld) -> f64 {
 }
 
 #[test]
+fn singular_inertia_cannot_advance_the_crank_as_a_free_rotor() {
+    let mut w = world(&gears());
+    w.apply_joint_torque("crank", 0.001);
+    w.try_step(0.001).unwrap();
+    let before = w.phyz_state().clone();
+    let model_dt = w.model().dt;
+    w.scale_instance_mass("wheel", 0.);
+    w.apply_joint_torque("crank", 0.01);
+    let err = w.try_step(0.0005).unwrap_err();
+    assert!(matches!(err, PhysicsError::MechanismSolve(_)));
+    assert!(err.to_string().contains("singular"));
+    assert_eq!(w.model().dt, model_dt);
+    let after = w.phyz_state();
+    assert_eq!(after.time, before.time);
+    assert_eq!(after.q.as_slice(), before.q.as_slice());
+    assert_eq!(after.v.as_slice(), before.v.as_slice());
+    assert_eq!(after.ctrl.as_slice(), before.ctrl.as_slice());
+}
+
+#[test]
+fn invalid_steps_leave_the_pair_ready_to_retry() {
+    let mut w = world(&gears());
+    for dt in [0., -0.001, f32::NAN, f32::INFINITY] {
+        assert!(matches!(
+            w.try_step(dt),
+            Err(PhysicsError::InvalidTimestep(_))
+        ));
+    }
+    w.apply_joint_torque("crank", f64::NAN);
+    assert!(matches!(
+        w.try_step(0.001),
+        Err(PhysicsError::MechanismSolve(_))
+    ));
+    near(w.get_joint_states()["crank"].velocity, 0.);
+    near(w.get_joint_states()["wheel"].position, 355.5);
+    w.apply_joint_torque("crank", 0.001);
+    w.try_step(0.001).unwrap();
+    assert!(w.get_joint_states()["crank"].velocity > 0.);
+    near(gap(&w), 0.);
+}
+
+#[test]
+fn tightening_backlash_cannot_launch_a_stationary_pair() {
+    for (dt, steps) in [(0.001, 10), (0.0005, 20)] {
+        for direction in [-1., 1.] {
+            let mut w = world(&gears());
+            let play = |backlash| JointDynamics {
+                backlash,
+                ..Default::default()
+            };
+            w.set_joint_dynamics("wheel", play(2.)).unwrap();
+            w.set_joint_velocity_raw("crank", &[direction]);
+            for _ in 0..steps {
+                w.try_step(dt).unwrap();
+            }
+            w.set_joint_velocity_raw("crank", &[0.]);
+            w.set_joint_velocity_raw("wheel", &[0.]);
+            let before = gap(&w);
+            near(before, direction * 0.005);
+
+            // The follower is ~0.286 degrees off center. Both a rigid mesh
+            // and a narrower +/-0.1 degree window would move it instantly.
+            for width in [0., 0.2] {
+                let result = w.set_joint_dynamics("wheel", play(width));
+                w.try_step(dt).unwrap();
+                near(w.get_joint_states()["crank"].velocity, 0.);
+                near(w.get_joint_states()["wheel"].velocity, 0.);
+                near(gap(&w), before);
+                assert!(result.is_err());
+            }
+            // A smaller window that still contains the pose is fine.
+            w.set_joint_dynamics("wheel", play(1.)).unwrap();
+            w.try_step(dt).unwrap();
+            near(gap(&w), before);
+            w.set_joint_velocity_raw("crank", &[direction]);
+            for _ in 0..steps {
+                w.try_step(dt).unwrap();
+            }
+            near(gap(&w).to_degrees(), direction * 0.5);
+        }
+    }
+}
+
+#[test]
 fn backlash_crosses_both_flanks_and_releases_on_reversal() {
     let mut w = world(&gears());
     w.set_joint_dynamics(
@@ -180,12 +264,12 @@ fn backlash_crosses_both_flanks_and_releases_on_reversal() {
     .unwrap();
     w.set_joint_velocity_raw("crank", &[2.]);
     for _ in 0..5 {
-        w.step(0.001);
+        w.try_step(0.001).unwrap();
     }
     near(gap(&w), 0.005);
     near(w.get_joint_states()["wheel"].velocity, 0.);
     for _ in 0..20 {
-        w.step(0.001);
+        w.try_step(0.001).unwrap();
     }
     near(gap(&w), 0.01);
     assert!(w.get_joint_states()["wheel"].velocity < 0.);
@@ -193,12 +277,12 @@ fn backlash_crosses_both_flanks_and_releases_on_reversal() {
     w.set_joint_velocity_raw("crank", &[-2.]);
     w.set_joint_velocity_raw("wheel", &[0.]);
     for _ in 0..15 {
-        w.step(0.001);
+        w.try_step(0.001).unwrap();
     }
     near(gap(&w), -0.005);
     near(w.get_joint_states()["wheel"].velocity, 0.);
     for _ in 0..10 {
-        w.step(0.001);
+        w.try_step(0.001).unwrap();
     }
     near(gap(&w), -0.01);
     assert!(w.get_joint_states()["wheel"].velocity > 0.);
@@ -217,19 +301,19 @@ fn brake_on_follower_stalls_then_slips_and_stops_without_reversing() {
     .unwrap();
     w.apply_joint_torque("crank", 0.009);
     for _ in 0..50 {
-        w.step(0.001);
+        w.try_step(0.001).unwrap();
     }
     near(w.get_joint_states()["crank"].velocity, 0.);
     w.apply_joint_torque("crank", 0.011);
-    w.step(0.001);
+    w.try_step(0.001).unwrap();
     assert!(w.get_joint_states()["crank"].velocity > 0.);
     w.apply_joint_torque("crank", 0.);
-    w.step(0.001);
+    w.try_step(0.001).unwrap();
     near(w.get_joint_states()["crank"].velocity, 0.);
     near(gap(&w), 0.);
     w.scale_joint_friction("wheel", 0.);
     w.apply_joint_torque("crank", -0.009);
-    w.step(0.001);
+    w.try_step(0.001).unwrap();
     assert!(w.get_joint_states()["crank"].velocity < 0.);
 }
 
@@ -249,14 +333,14 @@ fn stiff_output_spring_reaches_static_balance_and_returns_after_unloading() {
         .unwrap();
         w.apply_joint_torque("crank", 0.01);
         for _ in 0..200 {
-            w.step(dt);
+            w.try_step(dt).unwrap();
         }
         // k_eff = (1/2)^2 k. A torque of 0.01 Nm produces 0.004 rad.
         near(w.get_joint_states()["crank"].position.to_radians(), 0.004);
         near(gap(&w), 0.);
         w.apply_joint_torque("crank", 0.);
         for _ in 0..200 {
-            w.step(dt);
+            w.try_step(dt).unwrap();
         }
         near(w.get_joint_states()["crank"].position, 0.);
     }
@@ -271,7 +355,7 @@ fn follower_stop_also_stops_the_crank() {
     let mut w = world(&doc);
     w.set_joint_velocity("crank", 90.);
     for _ in 0..1000 {
-        w.step(0.001);
+        w.try_step(0.001).unwrap();
     }
     let s = w.get_joint_states();
     near(s["wheel"].position, 350.);
@@ -303,7 +387,7 @@ fn uncoupled_slider_spring_uses_mm_for_rest_and_si_for_force() {
     .unwrap();
     w.apply_joint_torque("wheel", 1.);
     for _ in 0..2000 {
-        w.step(0.001);
+        w.try_step(0.001).unwrap();
     }
     near(w.get_joint_states()["wheel"].position, 20.);
     near(w.get_joint_states()["crank"].position, 0.);
@@ -357,7 +441,7 @@ fn a_locked_wheel_leaves_only_the_free_play_at_the_crank() {
     for direction in [1., -1.] {
         w.apply_joint_torque("crank", 0.005 * direction);
         for _ in 0..200 {
-            w.step(0.0001);
+            w.try_step(0.0001).unwrap();
         }
         let s = w.get_joint_states();
         near(s["crank"].position, 2. * direction);
@@ -388,7 +472,7 @@ fn finite_brake_slips_on_impact_then_holds_a_static_load() {
     let extra = 2. * mass[(a, a)] / (mass[(a, a)] + 0.25 * mass[(b, b)]);
     w.apply_joint_torque("crank", 0.005);
     for _ in 0..10000 {
-        w.step(0.000001);
+        w.try_step(0.000001).unwrap();
     }
     let s = w.get_joint_states();
     near(gap(&w).to_degrees(), 1.);

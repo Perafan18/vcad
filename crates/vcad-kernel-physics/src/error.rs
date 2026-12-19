@@ -38,6 +38,14 @@ pub enum PhysicsError {
     #[error("Ground friction must be finite and nonnegative, got {0}")]
     InvalidGroundFriction(f64),
 
+    /// A CPU step requires a finite, strictly positive duration.
+    #[error("Invalid physics timestep {0} seconds")]
+    InvalidTimestep(f32),
+
+    /// The CPU mechanism constraints could not be applied to this step.
+    #[error("Mechanism solve failed: {0}")]
+    MechanismSolve(&'static str),
+
     /// No ground instance specified.
     #[error("No ground instance specified in document")]
     NoGroundInstance,

@@ -209,7 +209,7 @@ pub struct StepInfo {
     /// Episode ended because a termination condition fired.
     pub terminated: bool,
     /// Which condition fired (e.g. "base_height", "base_tilt",
-    /// "joint_limit", "end_effector_below_ground").
+    /// "joint_limit", "end_effector_below_ground") or a physics error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination_reason: Option<String>,
     /// True base origin height above world z=0 (meters), when a base is
@@ -501,6 +501,7 @@ impl RobotEnv {
     pub fn step_full(&mut self, action: Action) -> StepResult {
         self.pending_actions.push((self.latency_substeps, action));
 
+        let mut physics_error = None;
         for _ in 0..self.substeps {
             // Apply, in FIFO order, every queued action whose delay elapsed.
             let mut i = 0;
@@ -512,7 +513,10 @@ impl RobotEnv {
                     i += 1;
                 }
             }
-            self.world.step(self.dt);
+            if let Err(err) = self.world.try_step(self.dt) {
+                physics_error = Some(format!("physics_error: {err}"));
+                break;
+            }
             for pending in &mut self.pending_actions {
                 pending.0 = pending.0.saturating_sub(1);
             }
@@ -524,6 +528,8 @@ impl RobotEnv {
         let reward = self.compute_reward(&obs);
 
         let (terminated, termination_reason, joint_limit_violations) = self.check_termination(&obs);
+        let terminated = terminated || physics_error.is_some();
+        let termination_reason = physics_error.or(termination_reason);
         let truncated = self.current_step >= self.max_steps;
 
         // Both the termination decision above and these diagnostics read the
@@ -606,7 +612,7 @@ impl RobotEnv {
         state: &phyz::model::State,
     ) -> Result<Observation, PhysicsError> {
         self.world.load_phyz_state(state)?;
-        self.world.step(self.dt);
+        self.world.try_step(self.dt)?;
         self.world.load_phyz_state(state)?;
         Ok(self.observe())
     }
@@ -2375,6 +2381,32 @@ mod tests {
         let motor = env.world.motor("joint1").unwrap();
         assert_eq!(motor.kp, 200.0);
         assert_eq!(motor.kd, 5.0);
+    }
+
+    #[test]
+    fn rejected_mechanism_step_ends_the_episode_with_a_reason() {
+        let mut env = RobotEnv::new(
+            create_simple_robot(),
+            vec![],
+            None,
+            None,
+            Some(GroundConfig::disabled()),
+        )
+        .unwrap();
+        env.world
+            .set_joint_dynamics(
+                "joint2",
+                crate::JointDynamics {
+                    stiffness: 1.,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        env.world.scale_instance_mass("link2_inst", 0.);
+        let result = env.step_full(Action::Torque(vec![1., 0.]));
+        assert!(result.done && result.info.terminated);
+        assert!(result.info.termination_reason.unwrap().contains("singular"));
+        assert_eq!(result.observation.joint_velocities, vec![0., 0.]);
     }
 
     #[test]

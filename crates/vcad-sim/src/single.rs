@@ -50,7 +50,7 @@ impl SimPipeline {
         }
 
         // Step physics
-        self.world.step(dt);
+        self.world.try_step(dt)?;
 
         // Read back state
         let states = self.world.get_joint_states();
@@ -253,6 +253,15 @@ mod tests {
 
         // After reset, position should be back to initial (0)
         assert!((obs_after_reset.joint_positions[0]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejected_step_propagates_the_physics_error() {
+        let mut pipeline = SimPipeline::from_document(&test_document()).unwrap();
+        let before = pipeline.observe();
+        let result = pipeline.step(&[1.0], f32::NAN);
+        assert!(matches!(result, Err(SimError::Physics(_))));
+        assert_eq!(pipeline.observe().joint_positions, before.joint_positions);
     }
 
     #[test]

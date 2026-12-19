@@ -7,6 +7,7 @@ use phyz::math::{DMat, DVec};
 use vcad_ir::Joint;
 
 use super::{convert_state_to_physics, PhysicsError, PhysicsWorld};
+use PhysicsError::MechanismSolve;
 
 /// Passive forces on a scalar joint, configured with [`PhysicsWorld::set_joint_dynamics`].
 /// Zero defaults leave an uncoupled axis free and a coupling rigid.
@@ -40,6 +41,17 @@ struct Coupling {
     offset: f64,
 }
 
+impl Coupling {
+    fn gap(&self, q: &DVec) -> f64 {
+        let nominal = self.ratio * q[self.driver.q] + self.offset;
+        q[self.follower.q] - nominal
+    }
+
+    fn half_play(&self, backlash: f64) -> f64 {
+        backlash * self.follower.unit / 2.
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Mechanism {
     links: Vec<Coupling>,
@@ -47,6 +59,10 @@ pub(super) struct Mechanism {
 }
 
 impl Mechanism {
+    pub(super) fn is_active(&self) -> bool {
+        !self.axes.is_empty()
+    }
+
     pub(super) fn scale_losses(&mut self, v: usize, scale: f64) {
         if let Some((_, p)) = self.axes.get_mut(&v) {
             p.damping *= scale;
@@ -59,6 +75,8 @@ impl PhysicsWorld {
     /// Replace this joint's passive settings for subsequent CPU steps.
     /// These are runtime properties, independent of the actuator's effort
     /// limit. They are not saved to the document or exported to GPU batches.
+    /// If the current pose does not fit the requested backlash, the entire
+    /// edit is rejected. Reposition the pair inside the new clearance first.
     pub fn set_joint_dynamics(
         &mut self,
         id: &str,
@@ -81,7 +99,18 @@ impl PhysicsWorld {
                 "invalid passive properties on {id}"
             )));
         }
-        if backlash > 0. && !self.mechanism.links.iter().any(|c| c.follower.v == axis.v) {
+        if let Some(link) = self.mechanism.links.iter().find(|c| c.follower.v == axis.v) {
+            // Closing a gap by velocity projection would inject a speed
+            // proportional to 1/dt, even when both shafts are at rest.
+            let q = &self.state.q;
+            let gap = link.gap(q);
+            let roundoff = 8. * f64::EPSILON * (1. + q[axis.q].abs() + link.offset.abs());
+            if !gap.is_finite() || gap.abs() > link.half_play(backlash) + roundoff {
+                return Err(PhysicsError::InvalidJoint(format!(
+                    "current pose outside requested backlash on {id}"
+                )));
+            }
+        } else if backlash > 0. {
             return Err(PhysicsError::InvalidJoint(format!(
                 "backlash requires a coupled follower: {id}"
             )));
@@ -185,9 +214,9 @@ impl PhysicsWorld {
         Ok(())
     }
 
-    pub(super) fn solve_mechanism(&mut self, dt: f64) {
-        if self.mechanism.axes.is_empty() || dt <= 0. {
-            return;
+    pub(super) fn solve_mechanism(&mut self, dt: f64) -> Result<(), PhysicsError> {
+        if !self.mechanism.is_active() {
+            return Ok(());
         }
         // Use the full joint-space inertia, including shared moving parents.
         // A velocity assignment to the follower would lose the back reaction.
@@ -204,22 +233,36 @@ impl PhysicsWorld {
                 mass[(i, i)] += diag[i];
             }
         }
-        let Some(mut response) = mass.try_inverse() else {
-            return;
-        };
+        let mut response = mass
+            .try_inverse()
+            .ok_or(MechanismSolve("singular joint-space mass matrix"))?;
+        if !response.as_slice().iter().all(|x| x.is_finite()) {
+            return Err(MechanismSolve("non-finite inverse mass matrix"));
+        }
         let q = &self.state.q;
         let v = &mut self.state.v;
+        if !q
+            .as_slice()
+            .iter()
+            .chain(v.as_slice())
+            .all(|x| x.is_finite())
+        {
+            return Err(MechanismSolve("non-finite position or velocity"));
+        }
         let mut bounds = Vec::new();
         for c in &self.mechanism.links {
             let mut row = DVec::zeros(v.len());
             row[c.follower.v] = 1.;
             row[c.driver.v] = -c.ratio;
-            let gap = q[c.follower.q] - c.ratio * q[c.driver.q] - c.offset;
-            let half = self.mechanism.axes[&c.follower.v].1.backlash * c.follower.unit / 2.;
+            let gap = c.gap(q);
+            if !gap.is_finite() {
+                return Err(MechanismSolve("non-finite coupling gap"));
+            }
+            let half = c.half_play(self.mechanism.axes[&c.follower.v].1.backlash);
             if half > 0. {
                 bounds.push(Bound::travel(row, gap, [-half, half], dt));
             } else {
-                constrain(v, &mut response, &row, -gap / dt, 0.);
+                constrain(v, &mut response, &row, -gap / dt, 0.)?;
             }
         }
         for (axis, p) in self.mechanism.axes.values() {
@@ -235,7 +278,7 @@ impl PhysicsWorld {
                     &row,
                     -p.stiffness * error / drag,
                     1. / (dt * drag),
-                );
+                )?;
             }
             if p.dry_friction > 0. {
                 bounds.push(Bound {
@@ -248,25 +291,35 @@ impl PhysicsWorld {
                 bounds.push(Bound::travel(row, q[axis.q], limits, dt));
             }
         }
-        solve_bounds(v, &response, bounds);
+        solve_bounds(v, &response, bounds)
     }
 }
 
 // Solve J v' + softness · impulse = target. Eliminate this direction
 // from the inverse mass so later rows cannot break earlier gear meshes.
-fn constrain(v: &mut DVec, response: &mut DMat, row: &DVec, target: f64, softness: f64) {
+fn constrain(
+    v: &mut DVec,
+    response: &mut DMat,
+    row: &DVec,
+    target: f64,
+    softness: f64,
+) -> Result<(), PhysicsError> {
     let delta = response.mul_vec(row);
     let denom = row.dot(&delta) + softness;
-    if denom <= 0. {
-        return;
+    if !denom.is_finite() || denom <= 0. {
+        return Err(MechanismSolve("invalid effective inertia for a constraint"));
     }
     let impulse = (target - row.dot(v)) / denom;
+    if !impulse.is_finite() {
+        return Err(MechanismSolve("non-finite constraint impulse"));
+    }
     for i in 0..v.len() {
         v[i] += delta[i] * impulse;
         for j in 0..v.len() {
             response[(i, j)] -= delta[i] * delta[j] / denom;
         }
     }
+    Ok(())
 }
 
 // A stop bounds next-step travel. Dry friction instead targets zero speed
@@ -287,21 +340,30 @@ impl Bound {
     }
 }
 
-fn solve_bounds(v: &mut DVec, response: &DMat, bounds: Vec<Bound>) {
+fn solve_bounds(v: &mut DVec, response: &DMat, bounds: Vec<Bound>) -> Result<(), PhysicsError> {
     if bounds.is_empty() {
-        return;
+        return Ok(());
     }
     // Projected Gauss-Seidel in the remaining mobility after the springs and
     // rigid couplings. Remove the row's prior impulse before testing whether
     // it should stick, slide, or release a flank when the load reverses.
-    let mut rows: Vec<_> = bounds
-        .into_iter()
-        .filter_map(|b| {
-            let delta = response.mul_vec(&b.row);
-            let d = b.row.dot(&delta);
-            (d > 0.).then_some((b, delta, d, 0.))
-        })
-        .collect();
+    let mut rows = Vec::with_capacity(bounds.len());
+    for b in bounds {
+        let delta = response.mul_vec(&b.row);
+        let d = b.row.dot(&delta);
+        if !d.is_finite() {
+            return Err(MechanismSolve("non-finite response at a joint bound"));
+        }
+        if d <= 0. {
+            // An earlier rigid constraint can remove all mobility on this axis.
+            let speed = b.row.dot(v);
+            if speed < b.speed[0] || speed > b.speed[1] {
+                return Err(MechanismSolve("incompatible joint bounds"));
+            }
+            continue;
+        }
+        rows.push((b, delta, d, 0.));
+    }
     for _ in 0..64 {
         let mut change: f64 = 0.;
         for (b, delta, d, previous) in &mut rows {
@@ -309,6 +371,9 @@ fn solve_bounds(v: &mut DVec, response: &DMat, bounds: Vec<Bound>) {
             let target = free.clamp(b.speed[0], b.speed[1]);
             let impulse = ((target - free) / *d).clamp(-b.max_impulse, b.max_impulse);
             let step = impulse - *previous;
+            if !step.is_finite() {
+                return Err(MechanismSolve("non-finite bound impulse"));
+            }
             *previous = impulse;
             for i in 0..v.len() {
                 v[i] += delta[i] * step;
@@ -316,7 +381,26 @@ fn solve_bounds(v: &mut DVec, response: &DMat, bounds: Vec<Bound>) {
             }
         }
         if change < 1e-12 {
-            break;
+            return Ok(());
         }
+    }
+    Err(MechanismSolve(
+        "joint bounds did not converge in 64 iterations",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflicting_stops_cannot_return_the_last_iterate_as_a_solution() {
+        // Each stop can be satisfied alone, but not both on the same axis.
+        let stop =
+            |position| Bound::travel(DVec::from_vec(vec![1.]), 0., [position, position], 0.001);
+        let mut v = DVec::zeros(1);
+        let err =
+            solve_bounds(&mut v, &DMat::identity(1), vec![stop(0.), stop(0.001)]).unwrap_err();
+        assert!(err.to_string().contains("did not converge"));
     }
 }

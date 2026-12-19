@@ -3500,7 +3500,7 @@ fn simulate_file(
 
     let dt_f32 = dt as f32;
     for s in 1..=steps {
-        world.step(dt_f32);
+        world.try_step(dt_f32)?;
         if log_every > 0 && (s % log_every == 0 || s == steps) {
             let states = world.get_joint_states();
             let max_speed = states

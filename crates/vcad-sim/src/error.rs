@@ -9,8 +9,8 @@ pub enum SimError {
     #[error("Document has no assembly data (no instances or joints)")]
     NoAssembly,
 
-    /// Physics world construction failed.
-    #[error("Failed to build physics world: {0}")]
+    /// Physics world construction or simulation failed.
+    #[error("Physics error: {0}")]
     Physics(#[from] vcad_kernel_physics::PhysicsError),
 
     /// GPU initialization failed.

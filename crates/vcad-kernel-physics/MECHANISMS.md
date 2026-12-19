@@ -25,11 +25,11 @@ fn brake_test(doc: &vcad_ir::Document) -> Result<(), PhysicsError> {
     })?;
 
     world.apply_joint_torque("crank", 0.009);
-    for _ in 0..50 { world.step(0.001); }
+for _ in 0..50 { world.try_step(0.001)?; }
     assert!(world.get_joint_states()["crank"].velocity.abs() < 1e-7);
 
     world.apply_joint_torque("crank", 0.011);
-    world.step(0.001);
+world.try_step(0.001)?;
     assert!(world.get_joint_states()["crank"].velocity > 0.);
     Ok(())
 }
@@ -51,7 +51,13 @@ The wheel can oppose 0.02 N·m. At the crank that is 0.01 N·m. A locked output 
 
 Backlash is centered on the nominal phase. A 2° setting allows ±1° at the follower, or ±2° at the crank for this pair. It is independent of tooth profile clearance in the CAD geometry. The spring acts against a joint's rest position. Set that position to the initial phase for an unloaded start.
 
-For slip against the ground plane, enable ground contact and call `set_instance_ground_friction(instance_id, Some(mu))`. Pass `None` to restore the ground default. This coefficient is dimensionless.
+When tightening backlash, first bring the pair inside the new clearance. For example, a wheel 0.3° off center fits a total play of 1° but falls outside a total play of 0.4°. In the latter case `set_joint_dynamics` rejects the whole edit and leaves the existing settings and pose intact. This avoids turning an editing correction into a velocity impulse.
+
+For slip against the ground plane, enable ground contact and call `set_instance_ground_friction(instance_id, Some(mu))`. This dimensionless coefficient overrides only friction against the plane. Restitution and other properties come from the body's phyz material or the scene default. Pass `None` to resume inheriting friction too.
+
+## Rejected steps
+
+Use `try_step(dt)` to check each CPU step. The timestep must be finite and positive. A failed mechanism solve (for example, singular inertia or joint bounds that fail to converge) returns an error and restores the pre-step state and contact readings. Correct the model or input before retrying. The existing `step(dt)` method reports errors on stderr. The CPU pipeline and CLI propagate the error. In the gym, `step_full` ends the episode and records the reason in `info.termination_reason`.
 
 ## Solver scope
 
