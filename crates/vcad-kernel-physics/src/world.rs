@@ -188,6 +188,8 @@ pub struct PhysicsWorld {
     // Ground-plane contact configuration. Disabled by default at this level;
     // RobotEnv turns it on for gym use.
     ground: GroundConfig,
+    // Optional body-specific coefficients for CPU contacts with the plane.
+    ground_friction: HashMap<usize, f64>,
 
     // Per-body collision shapes used for ground contact — one entry per piece
     // of the body's convex decomposition (a URDF link's `<collision>` list),
@@ -691,6 +693,7 @@ impl PhysicsWorld {
             body_vels: vec![phyz::math::SpatialVec::zero(); nbodies],
             gain_scale: 1.0,
             ground: GroundConfig::disabled(),
+            ground_friction: HashMap::new(),
             contact_geometries,
             contact_support,
             has_floating_base,
@@ -768,6 +771,29 @@ impl PhysicsWorld {
         self.ground = ground;
     }
 
+    /// Override the Coulomb coefficient for one instance against the CPU
+    /// ground plane. Pass `None` to resume using [`GroundConfig::friction`].
+    /// This does not enable the ground or affect joint friction.
+    pub fn set_instance_ground_friction(
+        &mut self,
+        instance_id: &str,
+        friction: Option<f64>,
+    ) -> Result<(), PhysicsError> {
+        let &body = self
+            .instance_to_body
+            .get(instance_id)
+            .ok_or_else(|| PhysicsError::MissingInstance(instance_id.into()))?;
+        if let Some(mu) = friction {
+            if !mu.is_finite() || mu < 0. {
+                return Err(PhysicsError::InvalidGroundFriction(mu));
+            }
+            self.ground_friction.insert(body, mu);
+        } else {
+            self.ground_friction.remove(&body);
+        }
+        Ok(())
+    }
+
     /// Current ground-plane configuration.
     pub fn ground(&self) -> GroundConfig {
         self.ground
@@ -827,6 +853,18 @@ impl PhysicsWorld {
                     restitution: self.ground.restitution,
                     ..ContactMaterial::default()
                 };
+                // phyz indexes this slice by body. Preserve the shared,
+                // allocation-free material when no overrides are in use.
+                let mut per_body;
+                let materials = if self.ground_friction.is_empty() {
+                    std::slice::from_ref(&material)
+                } else {
+                    per_body = vec![material; self.model.bodies.len()];
+                    for (&body, &mu) in &self.ground_friction {
+                        per_body[body].friction = mu;
+                    }
+                    per_body.as_slice()
+                };
                 let config = ContactSolverConfig::simulation();
                 // Position stabilization is phyz's job now: `assemble` takes
                 // `dt` and applies the MuJoCo-style solref bias from each
@@ -838,7 +876,7 @@ impl PhysicsWorld {
                     &self.model,
                     &self.state,
                     &contacts,
-                    &[material],
+                    materials,
                     &free_v,
                     dt,
                     &config,

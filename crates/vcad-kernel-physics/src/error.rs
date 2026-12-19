@@ -34,6 +34,10 @@ pub enum PhysicsError {
     #[error("Invalid joint configuration: {0}")]
     InvalidJoint(String),
 
+    /// Invalid coefficient for contact with the ground plane.
+    #[error("Ground friction must be finite and nonnegative, got {0}")]
+    InvalidGroundFriction(f64),
+
     /// No ground instance specified.
     #[error("No ground instance specified in document")]
     NoGroundInstance,

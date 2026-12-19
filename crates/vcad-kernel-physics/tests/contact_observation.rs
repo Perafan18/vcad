@@ -131,3 +131,33 @@ fn gym_observation_surfaces_end_effector_contact() {
     let joint_slots: usize = env.joint_slot_counts().iter().sum();
     assert_eq!(env.observation_dim(), joint_slots * 2 + 12);
 }
+
+#[test]
+fn body_friction_can_override_and_restore_the_ground_default() {
+    let mut w = PhysicsWorld::from_document(&free_base_doc(30.)).unwrap();
+    w.set_ground(GroundConfig::default());
+    assert!(w.set_instance_ground_friction("missing", Some(0.)).is_err());
+    for mu in [-0.1, f64::NAN, f64::INFINITY] {
+        assert!(w
+            .set_instance_ground_friction("torso_inst", Some(mu))
+            .is_err());
+    }
+    for _ in 0..480 {
+        w.step(1. / 240.);
+    }
+    // Slide on a frictionless patch, then switch back to the default floor.
+    w.set_instance_ground_friction("torso_inst", Some(0.))
+        .unwrap();
+    w.set_joint_velocity_raw("floating_base", &[0., 0., 0., 0.25, 0., 0.]);
+    for _ in 0..60 {
+        w.step(1. / 240.);
+    }
+    let sliding = w.get_instance_velocity("torso_inst").unwrap()[0];
+    assert!((sliding - 0.25).abs() < 1e-4, "velocity {sliding}");
+    w.set_instance_ground_friction("torso_inst", None).unwrap();
+    for _ in 0..180 {
+        w.step(1. / 240.);
+    }
+    let stopped = w.get_instance_velocity("torso_inst").unwrap()[0];
+    assert!(stopped.abs() < 1e-3, "velocity {stopped}");
+}
