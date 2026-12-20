@@ -123,6 +123,7 @@ fn add_revolute(doc: &mut Document, id: &str, parent: &str, child: &str, anchor_
         },
         state: 0.0,
         coupling: None,
+        dynamics: None,
         passive: false,
     });
 }
@@ -181,6 +182,7 @@ fn ball_joint_pendulum_is_bounded_and_restoring() {
         kind: JointKind::Ball,
         state: 0.0,
         coupling: None,
+        dynamics: None,
         passive: false,
     });
     let mut world = PhysicsWorld::from_document(&doc).unwrap();
@@ -298,6 +300,7 @@ fn double_pendulum_does_not_gain_energy() {
         },
         state: 0.0,
         coupling: None,
+        dynamics: None,
         passive: false,
     });
     doc.joints.as_mut().unwrap()[0].state = 90.0;

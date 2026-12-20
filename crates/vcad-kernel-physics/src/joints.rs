@@ -351,6 +351,7 @@ mod tests {
             },
             state: 0.0,
             coupling: None,
+            dynamics: None,
             passive: false,
         };
 

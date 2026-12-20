@@ -135,6 +135,7 @@ fn doc_with(n_pendula: usize, axis: V, first_state: f64) -> Document {
             },
             state: if i == 0 { first_state } else { 0.0 },
             coupling: None,
+            dynamics: None,
             passive: false,
         });
     }

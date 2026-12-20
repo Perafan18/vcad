@@ -9,22 +9,7 @@ use vcad_ir::Joint;
 use super::{convert_state_to_physics, PhysicsError, PhysicsWorld};
 use PhysicsError::MechanismSolve;
 
-/// Passive forces on a scalar joint, configured with [`PhysicsWorld::set_joint_dynamics`].
-/// Zero defaults leave an uncoupled axis free and a coupling rigid.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct JointDynamics {
-    /// Zero-force spring coordinate in degrees or mm, in the joint's own frame.
-    pub rest_position: f64,
-    /// Spring constant in N·m/rad or N/m.
-    pub stiffness: f64,
-    /// Viscous loss in N·m·s/rad or N·s/m.
-    pub damping: f64,
-    /// Maximum opposing torque (N·m) or force (N), including at rest.
-    pub dry_friction: f64,
-    /// Total free play in follower degrees or mm, centered on the ideal mesh.
-    /// Only valid on the follower of a joint coupling.
-    pub backlash: f64,
-}
+pub use vcad_ir::JointDynamics;
 
 #[derive(Clone, Copy)]
 struct Axis {
@@ -73,8 +58,8 @@ impl Mechanism {
 
 impl PhysicsWorld {
     /// Replace this joint's passive settings for subsequent CPU steps.
-    /// These are runtime properties, independent of the actuator's effort
-    /// limit. They are not saved to the document or exported to GPU batches.
+    /// This override lasts for this world only. Edit `Joint::dynamics` on
+    /// the source document to persist a setting across reloads and resets.
     /// If the current pose does not fit the requested backlash, the entire
     /// edit is rejected. Reposition the pair inside the new clearance first.
     pub fn set_joint_dynamics(

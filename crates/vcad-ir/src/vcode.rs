@@ -1113,6 +1113,7 @@ fn parse_joint(
                 kind: JointKind::Fixed,
                 state: 0.0,
                 coupling: None,
+                dynamics: None,
                 passive: false,
             });
         }
@@ -1155,6 +1156,7 @@ fn parse_joint(
                 },
                 state: 0.0,
                 coupling: None,
+                dynamics: None,
                 passive: false,
             });
         }
@@ -1197,6 +1199,7 @@ fn parse_joint(
                 },
                 state: 0.0,
                 coupling: None,
+                dynamics: None,
                 passive: false,
             });
         }
@@ -1231,6 +1234,7 @@ fn parse_joint(
                 },
                 state: 0.0,
                 coupling: None,
+                dynamics: None,
                 passive: false,
             });
         }
@@ -1259,6 +1263,7 @@ fn parse_joint(
                 kind: JointKind::Ball,
                 state: 0.0,
                 coupling: None,
+                dynamics: None,
                 passive: false,
             });
         }
@@ -1287,6 +1292,7 @@ fn parse_joint(
                 kind: JointKind::Free,
                 state: 0.0,
                 coupling: None,
+                dynamics: None,
                 passive: false,
             });
         }
@@ -3892,6 +3898,7 @@ CAM cam2 0 100 0 0 0 0"#;
             },
             state: 0.0,
             coupling: None,
+            dynamics: None,
             passive: false,
         }]);
 

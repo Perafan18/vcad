@@ -724,6 +724,13 @@ impl PhysicsWorld {
         }
 
         world.bind_couplings(joints)?;
+        // A follower's backlash is valid only after its coupling has been
+        // resolved, even when it precedes the driver in the document.
+        for joint in joints {
+            if let Some(dynamics) = joint.dynamics {
+                world.set_joint_dynamics(&joint.id, dynamics)?;
+            }
+        }
 
         // Run initial FK
         world.refresh_kinematics();
@@ -2326,6 +2333,7 @@ mod tests {
             },
             state: 0.0,
             coupling: None,
+            dynamics: None,
             passive: false,
         }]);
         doc.ground_instance_id = Some("anchor_inst".to_string());
@@ -2459,6 +2467,7 @@ mod tests {
             },
             state: 0.0,
             coupling: None,
+            dynamics: None,
             passive: false,
         }]);
 
@@ -2777,6 +2786,7 @@ mod tests {
             },
             state: 0.0,
             coupling: None,
+            dynamics: None,
             passive: false,
         }]);
         doc.ground_instance_id = Some("base_inst".into());
@@ -2893,6 +2903,7 @@ mod tests {
             },
             state: 0.0,
             coupling: None,
+            dynamics: None,
             passive: false,
         };
         doc.joints = Some(vec![

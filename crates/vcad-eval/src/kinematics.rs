@@ -614,6 +614,7 @@ mod tests {
             },
             state,
             coupling: None,
+            dynamics: None,
             passive,
         };
         let inst = |id: &str| vcad_ir::Instance {
@@ -681,6 +682,7 @@ mod tests {
                 ratio,
                 offset,
             }),
+            dynamics: None,
             passive: false,
         }
     }

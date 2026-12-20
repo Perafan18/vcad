@@ -51,6 +51,14 @@ impl BatchSimPipeline {
     ///
     /// A default would have hidden that again, so there isn't one.
     pub fn from_document(doc: &Document, n_envs: usize, dt: f64) -> Result<Self, SimError> {
+        // A batch only receives the phyz model. Passive CPU constraint rows
+        // would disappear on the way to the GPU, changing the experiment.
+        if let Some(joint) = doc.joints.iter().flatten().find(|j| j.dynamics.is_some()) {
+            return Err(SimError::Gpu(format!(
+                "joint '{}' declares CPU-only dynamics, use SimPipeline",
+                joint.id
+            )));
+        }
         // One model builder for the whole stack: `PhysicsWorld::from_document`
         // is what the CPU gym env runs, with authored inertials, collider
         // masses, joint frames and limits. The GPU batch inherits it verbatim

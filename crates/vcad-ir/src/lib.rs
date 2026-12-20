@@ -195,6 +195,11 @@ pub struct Joint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-rs", ts(optional))]
     pub coupling: Option<JointCoupling>,
+    /// Optional passive forces and play for a scalar joint in CPU simulation.
+    /// The initial pose is still defined by `state` or `coupling`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-rs", ts(optional))]
+    pub dynamics: Option<JointDynamics>,
     /// Passive joint: its state is solved by forward kinematics so every
     /// kinematic loop closes (a four-bar's coupler and rocker pins, every
     /// joint of a Jansen leg but the crank). The authored `state` is only the
@@ -203,6 +208,38 @@ pub struct Joint {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts-rs", ts(as = "Option<bool>", optional))]
     pub passive: bool,
+}
+
+/// Passive settings for a revolute or slider joint. Omitted values are zero.
+/// The physics world checks finite values, nonnegative coefficients and coupling context.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-rs", ts(export, export_to = "bindings/"))]
+pub struct JointDynamics {
+    /// Zero-force spring coordinate in degrees or mm, in the joint's own frame.
+    #[serde(rename = "restPosition")]
+    #[cfg_attr(
+        feature = "ts-rs",
+        ts(as = "Option<f64>", optional, rename = "restPosition")
+    )]
+    pub rest_position: f64,
+    /// Spring constant in N·m/rad or N/m.
+    #[cfg_attr(feature = "ts-rs", ts(as = "Option<f64>", optional))]
+    pub stiffness: f64,
+    /// Viscous loss in N·m·s/rad or N·s/m.
+    #[cfg_attr(feature = "ts-rs", ts(as = "Option<f64>", optional))]
+    pub damping: f64,
+    /// Maximum opposing torque (N·m) or force (N), including at rest.
+    #[serde(rename = "dryFriction")]
+    #[cfg_attr(
+        feature = "ts-rs",
+        ts(as = "Option<f64>", optional, rename = "dryFriction")
+    )]
+    pub dry_friction: f64,
+    /// Total free play in follower degrees or mm. Requires a coupling.
+    #[cfg_attr(feature = "ts-rs", ts(as = "Option<f64>", optional))]
+    pub backlash: f64,
 }
 
 /// A linear coupling between two joints: `state = ratio · driver + offset`.
@@ -3912,6 +3949,7 @@ mod tests {
             },
             state: 0.0,
             coupling: None,
+            dynamics: None,
             passive: false,
         }]);
 

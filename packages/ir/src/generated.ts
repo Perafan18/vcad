@@ -4410,6 +4410,11 @@ state: number,
  */
 coupling?: JointCoupling, 
 /**
+ * Optional passive forces and play for a scalar joint in CPU simulation.
+ * The initial pose is still defined by `state` or `coupling`.
+ */
+dynamics?: JointDynamics, 
+/**
  * Passive joint: its state is solved by forward kinematics so every
  * kinematic loop closes (a four-bar's coupler and rocker pins, every
  * joint of a Jansen leg but the crank). The authored `state` is only the
@@ -4439,6 +4444,32 @@ ratio: number,
  * Constant added after scaling (degrees or mm).
  */
 offset: number, };
+
+/**
+ * Passive settings for a revolute or slider joint. Omitted values are zero.
+ * The physics world checks finite values, nonnegative coefficients and coupling context.
+ */
+export type JointDynamics = { 
+/**
+ * Zero-force spring coordinate in degrees or mm, in the joint's own frame.
+ */
+restPosition?: number, 
+/**
+ * Spring constant in N·m/rad or N/m.
+ */
+stiffness?: number, 
+/**
+ * Viscous loss in N·m·s/rad or N·s/m.
+ */
+damping?: number, 
+/**
+ * Maximum opposing torque (N·m) or force (N), including at rest.
+ */
+dryFriction?: number, 
+/**
+ * Total free play in follower degrees or mm. Requires a coupling.
+ */
+backlash?: number, };
 
 /**
  * Joint kind variants for assembly joints.

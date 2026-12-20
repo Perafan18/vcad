@@ -25,11 +25,11 @@ fn brake_test(doc: &vcad_ir::Document) -> Result<(), PhysicsError> {
     })?;
 
     world.apply_joint_torque("crank", 0.009);
-for _ in 0..50 { world.try_step(0.001)?; }
+    for _ in 0..50 { world.try_step(0.001)?; }
     assert!(world.get_joint_states()["crank"].velocity.abs() < 1e-7);
 
     world.apply_joint_torque("crank", 0.011);
-world.try_step(0.001)?;
+    world.try_step(0.001)?;
     assert!(world.get_joint_states()["crank"].velocity > 0.);
     Ok(())
 }
@@ -39,7 +39,25 @@ The wheel can oppose 0.02 N·m. At the crank that is 0.01 N·m. A locked output 
 
 ## Configuration
 
-`set_joint_dynamics` replaces the settings for one scalar axis. These settings live in the CPU world. Apply them again after constructing a new world. The coupling itself comes from the document.
+Store passive settings in the optional `dynamics` object on each revolute or slider joint. For example, these fields on a revolute driver start the axis at 0° with a preloaded spring.
+
+```json
+{
+  "state": 0,
+  "dynamics": {
+    "restPosition": 90,
+    "stiffness": 0.001,
+    "damping": 0.00013,
+    "dryFriction": 0.0001
+  }
+}
+```
+
+Each omitted setting defaults to zero. A follower can also declare `"backlash": 0.5` inside its dynamics. The CPU resolves coupling phases before applying the settings. The rest position defines the zero of the spring, independently of the initial pose. There is no implicit motor. Invalid coefficients, non-scalar axes and play on an uncoupled joint fail at world construction.
+
+For persistent Rust edits assign `joint.dynamics = Some(settings)` before saving the document. Both JSON and native CRDT snapshots preserve authored values. A new CPU world, a gym reset and a single-pipeline reset all read the same settings. A call to `world.set_joint_dynamics(id, settings)` overrides just that world and leaves the source document unchanged. Resetting discards that override.
+
+Use JSON or a native snapshot for round trips. The compact VCode and Loon exporters do not encode these settings. GPU batches reject a document containing `dynamics` because they cannot apply the CPU constraints. Older files with no such field remain unchanged. Rust joint literals use `dynamics: None` for the legacy behavior.
 
 | Setting | Revolute | Slider |
 | --- | --- | --- |

@@ -1297,6 +1297,7 @@ impl<'a> UrdfReader<'a> {
             kind,
             state: 0.0,
             coupling: None,
+            dynamics: None,
             passive: false,
         })
     }

@@ -1277,6 +1277,17 @@ fn migrate_assembly(crdt: &mut CrdtDocument, ctx: &mut MigrationCtx, doc: &Docum
                 }
             }
 
+            if let Some(d) = joint.dynamics {
+                for (key, value) in [
+                    ("rest_position", d.rest_position),
+                    ("stiffness", d.stiffness),
+                    ("damping", d.damping),
+                    ("dry_friction", d.dry_friction),
+                    ("backlash", d.backlash),
+                ] {
+                    params.insert(key.to_string(), Value::F64(value));
+                }
+            }
             if joint.passive {
                 params.insert("passive".to_string(), Value::Bool(true));
             }
@@ -1909,8 +1920,22 @@ mod tests {
         }))
         .expect("gear fixture");
         doc.joints.as_mut().unwrap()[2].state = 40.0;
+        let dynamics = vcad_ir::JointDynamics {
+            rest_position: -12.0,
+            stiffness: 0.02,
+            damping: 0.001,
+            dry_friction: 0.003,
+            backlash: 0.25,
+        };
+        doc.joints.as_mut().unwrap()[1].dynamics = Some(dynamics);
         for _ in 0..3 {
-            doc = crate::materializer::materialize(&migrate_v1(&doc)).document;
+            let api = crate::DocumentApi::from_ir(&doc.to_json().unwrap(), vcad_crdt::ReplicaId(1))
+                .unwrap();
+            let saved = api.save();
+            doc = crate::DocumentApi::load(&saved, vcad_crdt::ReplicaId(2))
+                .unwrap()
+                .get_state()
+                .document;
             let joints = doc.joints.as_ref().expect("joints");
             assert_eq!(joints.len(), 3);
             // Instance ids are re-minted too; find joints by their driver graph.
@@ -1926,6 +1951,9 @@ mod tests {
                 .iter()
                 .find(|j| j.coupling.as_ref().map(|c| &c.driver) == Some(&mid.id))
                 .expect("last gear coupled to the remapped middle id");
+            assert_eq!(root.dynamics, None);
+            assert_eq!(mid.dynamics, Some(dynamics));
+            assert_eq!(tip.dynamics, None);
             assert_eq!(mid.coupling.as_ref().unwrap().ratio, -0.5);
             assert_eq!(tip.coupling.as_ref().unwrap().offset, 1.0);
             let solved = vcad_eval::kinematics::resolve_coupled_states(joints);

@@ -1205,6 +1205,7 @@ mod tests {
                 },
                 state: 0.0,
                 coupling: None,
+                dynamics: None,
                 passive: false,
             },
             Joint {
@@ -1222,6 +1223,7 @@ mod tests {
                 },
                 state: 0.0,
                 coupling: None,
+                dynamics: None,
                 passive: false,
             },
         ]);
@@ -1296,6 +1298,7 @@ mod tests {
             },
             state,
             coupling: None,
+            dynamics: None,
             passive: false,
         };
 
@@ -1418,6 +1421,7 @@ mod tests {
                 },
                 state: 0.0,
                 coupling: None,
+                dynamics: None,
                 passive: false,
             },
             Joint {
@@ -1430,6 +1434,7 @@ mod tests {
                 kind: JointKind::Fixed,
                 state: 0.0,
                 coupling: None,
+                dynamics: None,
                 passive: false,
             },
         ]);
@@ -1564,6 +1569,7 @@ mod tests {
             kind,
             state: 0.0,
             coupling: None,
+            dynamics: None,
             passive: false,
         };
         doc.joints = Some(vec![
@@ -1841,6 +1847,7 @@ mod tests {
             // Start horizontal so it has to swing down into the floor.
             state: 90.0,
             coupling: None,
+            dynamics: None,
             passive: false,
         }]);
         doc.ground_instance_id = Some("post_inst".to_string());

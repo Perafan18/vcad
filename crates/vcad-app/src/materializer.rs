@@ -1962,6 +1962,24 @@ fn materialize_joint(doc: &mut Document, fid: FeatureId, feature: &FeatureState)
         _ => None,
     };
 
+    // Keep the values on the feature itself so migration can remap joint
+    // ids without a second reference table. A legacy joint has no block.
+    let rest_position = get_f64(feature, "rest_position");
+    let stiffness = get_f64(feature, "stiffness");
+    let damping = get_f64(feature, "damping");
+    let dry_friction = get_f64(feature, "dry_friction");
+    let backlash = get_f64(feature, "backlash");
+    let dynamics = [rest_position, stiffness, damping, dry_friction, backlash]
+        .iter()
+        .any(Option::is_some)
+        .then(|| vcad_ir::JointDynamics {
+            rest_position: rest_position.unwrap_or_default(),
+            stiffness: stiffness.unwrap_or_default(),
+            damping: damping.unwrap_or_default(),
+            dry_friction: dry_friction.unwrap_or_default(),
+            backlash: backlash.unwrap_or_default(),
+        });
+
     let joints = doc.joints.get_or_insert_with(Vec::new);
     joints.push(Joint {
         id,
@@ -1973,6 +1991,7 @@ fn materialize_joint(doc: &mut Document, fid: FeatureId, feature: &FeatureState)
         kind,
         state,
         coupling,
+        dynamics,
         passive: get_bool(feature, "passive").unwrap_or(false),
     });
 }

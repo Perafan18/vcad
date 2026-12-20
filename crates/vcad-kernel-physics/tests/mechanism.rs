@@ -493,3 +493,124 @@ fn inconsistent_initial_phase_and_stops_are_rejected() {
     }
     assert!(PhysicsWorld::from_document(&doc).is_err());
 }
+
+#[test]
+fn authored_dynamics_match_runtime_settings_after_json_reload() {
+    let mut doc = gears();
+    assert!(!doc.to_json().unwrap().contains("\"dynamics\""));
+    let mut reference = world(&doc);
+    let driver = JointDynamics {
+        rest_position: 90.,
+        stiffness: 0.001,
+        damping: 0.00013,
+        ..Default::default()
+    };
+    let follower = JointDynamics {
+        dry_friction: 0.001,
+        backlash: 0.5,
+        ..Default::default()
+    };
+    reference.set_joint_dynamics("crank", driver).unwrap();
+    reference.set_joint_dynamics("wheel", follower).unwrap();
+
+    let js = doc.joints.as_mut().unwrap();
+    js[0].dynamics = Some(follower);
+    js[1].dynamics = Some(driver);
+    let data = doc.to_json().unwrap();
+    assert!(data.contains("\"dryFriction\""));
+    assert!(data.contains("\"restPosition\""));
+    let copy = vcad_ir::file_io::parse_vcad_file(&data).unwrap().document;
+    assert_eq!(copy.joints, doc.joints);
+    let mut w = world(&copy);
+    near(w.get_joint_states()["crank"].position, 0.);
+    near(w.get_joint_states()["wheel"].position, 355.5);
+    for _ in 0..200 {
+        reference.try_step(0.001).unwrap();
+        w.try_step(0.001).unwrap();
+        let a = reference.get_joint_states();
+        let b = w.get_joint_states();
+        for id in ["crank", "wheel"] {
+            near(a[id].position, b[id].position);
+            near(a[id].velocity, b[id].velocity);
+            near(b[id].effort, 0.);
+        }
+    }
+    assert!(w.get_joint_states()["crank"].position > 1.);
+    assert!(w.get_joint_states()["wheel"].position < 355.);
+}
+
+#[test]
+fn sparse_settings_default_to_zero_and_invalid_documents_fail_before_stepping() {
+    let mut value = serde_json::to_value(gears()).unwrap();
+    let decode = |v: &serde_json::Value| Document::from_json(&v.to_string()).unwrap();
+    value["joints"][1]["dynamics"] = json!({"dryFriction": 0.01});
+    let doc = decode(&value);
+    let mut w = world(&doc);
+    w.apply_joint_torque("crank", 0.005);
+    w.try_step(0.001).unwrap();
+    near(w.get_joint_states()["crank"].velocity, 0.);
+
+    for bad in [
+        json!({"stiffness": -1.}),
+        json!({"dryFriction": -2.}),
+        json!({"damping": -1.}),
+        json!({"backlash": 1.}), // driver has no incoming coupling
+    ] {
+        value["joints"][1]["dynamics"] = bad;
+        assert!(matches!(
+            PhysicsWorld::from_document(&decode(&value)),
+            Err(PhysicsError::InvalidJoint(msg)) if msg.contains("crank")
+        ));
+    }
+    value["joints"][1]["dynamics"] = json!({"stiffnes": 1.});
+    assert!(Document::from_json(&value.to_string()).is_err());
+}
+
+#[test]
+fn a_saved_slider_rest_position_is_in_mm_and_requires_a_scalar_axis() {
+    let mut doc = serde_json::to_value(gears()).unwrap();
+    let follower = &mut doc["joints"][0];
+    follower["coupling"] = json!(null);
+    follower["kind"] = json!({"type":"Slider", "axis":{"x":1,"y":0,"z":0}});
+    follower["dynamics"] = json!({"restPosition":-10., "stiffness":100., "damping":3.});
+    let parsed = Document::from_json(&doc.to_string()).unwrap();
+    let mut w = world(&parsed);
+    for _ in 0..2000 {
+        w.try_step(0.001).unwrap();
+    }
+    near(w.get_joint_states()["wheel"].position, -10.);
+    near(w.get_joint_states()["crank"].position, 0.);
+
+    doc["joints"][0]["kind"] = json!({"type":"Fixed"});
+    let fixed = Document::from_json(&doc.to_string()).unwrap();
+    assert!(PhysicsWorld::from_document(&fixed).is_err());
+}
+
+#[test]
+fn reset_reinstates_authored_spring_without_a_motor() {
+    use vcad_kernel_physics::{Action, GroundConfig, RobotEnv};
+
+    let mut doc = gears();
+    doc.joints.as_mut().unwrap()[1].dynamics = Some(JointDynamics {
+        stiffness: 0.001,
+        rest_position: 90.,
+        ..Default::default()
+    });
+    let mut env = RobotEnv::new(
+        doc,
+        vec![],
+        Some(0.001),
+        Some(1),
+        Some(GroundConfig::disabled()),
+    )
+    .unwrap();
+    let advance = |env: &mut RobotEnv| env.step(Action::Torque(vec![0., 0.])).0;
+    let first = advance(&mut env);
+    let i = env.joint_observation_index("crank").unwrap();
+    assert!(first.joint_velocities[i] > 0.);
+    advance(&mut env);
+    near(env.reset().joint_positions[i], 0.);
+    let replay = advance(&mut env);
+    assert_eq!(replay.joint_positions, first.joint_positions);
+    assert_eq!(replay.joint_velocities, first.joint_velocities);
+}

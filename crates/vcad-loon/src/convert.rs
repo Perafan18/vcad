@@ -539,6 +539,7 @@ fn convert_assembly(ctx: &mut ConvertCtx, fields: &[Value]) -> Result<(), String
                     },
                     state: 0.0,
                     coupling: None,
+                    dynamics: None,
                     passive: false,
                 }
             }
@@ -568,6 +569,7 @@ fn convert_assembly(ctx: &mut ConvertCtx, fields: &[Value]) -> Result<(), String
                     },
                     state: 0.0,
                     coupling: None,
+                    dynamics: None,
                     passive: false,
                 }
             }
@@ -589,6 +591,7 @@ fn convert_assembly(ctx: &mut ConvertCtx, fields: &[Value]) -> Result<(), String
                     kind: JointKind::Fixed,
                     state: 0.0,
                     coupling: None,
+                    dynamics: None,
                     passive: false,
                 }
             }
@@ -610,6 +613,7 @@ fn convert_assembly(ctx: &mut ConvertCtx, fields: &[Value]) -> Result<(), String
                     kind: JointKind::Ball,
                     state: 0.0,
                     coupling: None,
+                    dynamics: None,
                     passive: false,
                 }
             }

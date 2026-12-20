@@ -201,6 +201,7 @@ mod tests {
             },
             state: 0.0,
             coupling: None,
+            dynamics: None,
             passive: false,
         }]);
 
@@ -236,6 +237,37 @@ mod tests {
         let obs = pipeline.observe();
         assert_eq!(obs.joint_positions.len(), 1);
         assert_eq!(obs.joint_velocities.len(), 1);
+    }
+
+    #[test]
+    fn gpu_batch_cannot_silently_discard_authored_dynamics() {
+        let mut doc = test_document();
+        doc.joints.as_mut().unwrap()[0].dynamics = Some(vcad_ir::JointDynamics {
+            dry_friction: 0.01,
+            ..Default::default()
+        });
+        assert!(matches!(
+            crate::BatchSimPipeline::from_document(&doc, 1, 0.001),
+            Err(SimError::Gpu(msg)) if msg.contains("shoulder") && msg.contains("CPU")
+        ));
+    }
+
+    #[test]
+    fn reset_restores_document_dynamics() {
+        let mut doc = test_document();
+        doc.joints.as_mut().unwrap()[0].dynamics = Some(vcad_ir::JointDynamics {
+            rest_position: 30.,
+            stiffness: 0.1,
+            ..Default::default()
+        });
+        let mut pipeline = SimPipeline::from_document(&doc).unwrap();
+        let first = pipeline.step(&[0.], 0.001).unwrap();
+        assert!(first.joint_velocities[0] > 0.);
+        pipeline.step(&[1.], 0.001).unwrap();
+        pipeline.reset().unwrap();
+        let replay = pipeline.step(&[0.], 0.001).unwrap();
+        assert_eq!(replay.joint_positions, first.joint_positions);
+        assert_eq!(replay.joint_velocities, first.joint_velocities);
     }
 
     #[test]
