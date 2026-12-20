@@ -73,6 +73,56 @@ When tightening backlash, first bring the pair inside the new clearance. For exa
 
 For slip against the ground plane, enable ground contact and call `set_instance_ground_friction(instance_id, Some(mu))`. This dimensionless coefficient overrides only friction against the plane. Restitution and other properties come from the body's phyz material or the scene default. Pass `None` to resume inheriting friction too.
 
+## Selected body contacts
+
+Use `PhysicsWorld::from_document_with_contacts(&doc, &pairs)` or
+`SimPipeline::from_document_with_contacts(&doc, &pairs)` for frictionless
+contact between specific instances. A pipeline reset reuses its pairs and
+clears prior impulses. Ordinary constructors keep body pairs disabled.
+The list is an input to the CPU simulation, stored separately from the CAD
+document. Update the IDs if a conversion assigns new instance IDs.
+
+For a sphere approaching a stop, a pairs file could contain the following.
+
+```json
+[
+  { "a": "stage", "b": "stop", "restitution": 0.4, "restSpeed": 0.01 }
+]
+```
+
+```sh
+vcad simulate assembly.vcad --steps 4000 --dt 0.0005 --contact-pairs pairs.json --contact-log impulses.jsonl
+cargo test --locked -p vcad-kernel-physics --test body_pairs
+cargo test --locked -p vcad --test simulate_contacts
+```
+
+The optional log must be a new file. Each JSON line contains the 1-based
+step, both instance IDs, absolute time in seconds, approach speed in m/s and
+normal impulse in N·s. Rust callers can read `pair_impulses()` after each
+successful step for the pair index and time **within** the step. Sustained
+contact can produce an impulse each step. Counting these records counts
+solver impulses, not separate collisions. Ground sensors are unchanged.
+
+- Both coefficients default to zero. Restitution ranges from 0 to 1.
+  A positive `restSpeed` suppresses bounce at low speed. The phyz ramp
+  reaches full restitution at twice that speed.
+- Use a grounded assembly with fixed, revolute or slider joints. Each
+  selected instance needs one sphere, cylinder or box as its collider
+  (the part root by default). Translations, identity transform wrappers
+  and joint-frame rotations are supported. The supported pairs are two
+  spheres, a sphere and a finite box, or two parallel cylinders. Initial
+  overlap, duplicate pairs and unsupported shapes are errors.
+- The CPU step predicts a closing time from the relative point Jacobian,
+  advances the joints and checks separation again. Touching normals are
+  projected together using the articulated response after couplings and
+  passive forces. Subsequent impacts use the remaining time. Inertial
+  response and smooth forces are evaluated once per step.
+- Use small steps and check convergence. The closing-time estimate can
+  miss curved motion that enters and leaves contact within one step.
+  Detected overlap above 1 µm or exhausting 64 contact iterations rejects
+  the step. Use a smaller step before retrying. This path models rigid
+  normal impulses only. It cannot predict peak stress or force duration.
+
 ## Rejected steps
 
 Use `try_step(dt)` to check each CPU step. The timestep must be finite and positive. A failed mechanism solve (for example, singular inertia or joint bounds that fail to converge) returns an error and restores the pre-step state and contact readings. Correct the model or input before retrying. The existing `step(dt)` method reports errors on stderr. The CPU pipeline and CLI propagate the error. In the gym, `step_full` ends the episode and records the reason in `info.termination_reason`.

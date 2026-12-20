@@ -535,6 +535,12 @@ enum Commands {
         /// Print joint states every N steps (0 = only summary)
         #[arg(long, default_value = "60")]
         log_every: u32,
+        /// JSON array of explicit body contact pairs for a scalar-joint mechanism
+        #[arg(long, value_name = "FILE", conflicts_with = "floating_base")]
+        contact_pairs: Option<PathBuf>,
+        /// Create a new JSONL file with every pair impulse, independent of --log-every
+        #[arg(long, value_name = "FILE", requires = "contact_pairs")]
+        contact_log: Option<PathBuf>,
         /// Search root for `package://NAME/...` URI resolution. Repeat for
         /// multiple roots. Each root is expected to contain `NAME/`
         /// subdirectories (the standard ROS package layout).
@@ -1125,6 +1131,8 @@ fn run_command(cli: Cli) -> Result<()> {
             steps,
             dt,
             log_every,
+            contact_pairs,
+            contact_log,
             package_roots,
             floating_base,
             floating_base_link,
@@ -1136,6 +1144,7 @@ fn run_command(cli: Cli) -> Result<()> {
                 dt,
                 log_every,
                 &package_roots,
+                (contact_pairs.as_deref(), contact_log.as_deref()),
                 FloatingBase {
                     enabled: floating_base,
                     link: floating_base_link,
@@ -3439,9 +3448,11 @@ fn simulate_file(
     dt: f64,
     log_every: u32,
     package_roots: &[PathBuf],
+    contacts: (Option<&Path>, Option<&Path>),
     floating: FloatingBase,
 ) -> Result<()> {
-    use vcad_kernel_physics::PhysicsWorld;
+    use std::io::{BufWriter, Write};
+    use vcad_kernel_physics::{ContactPair, PhysicsWorld};
     use vcad_kernel_urdf::UrdfReadOptions;
 
     let ext = input
@@ -3480,15 +3491,30 @@ fn simulate_file(
     let num_parts = doc.part_defs.as_ref().map(|p| p.len()).unwrap_or(0);
     let num_joints_doc = doc.joints.as_ref().map(|j| j.len()).unwrap_or(0);
 
-    let mut world = PhysicsWorld::from_document(&doc)?;
+    let pairs: Vec<ContactPair> = if let Some(path) = contacts.0 {
+        let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_slice(&data).with_context(|| format!("parsing {}", path.display()))?
+    } else {
+        Vec::new()
+    };
+    let mut world = PhysicsWorld::from_document_with_contacts(&doc, &pairs)?;
+    let mut log = contacts
+        .1
+        .map(|path| {
+            std::fs::File::create_new(path)
+                .map(BufWriter::new)
+                .with_context(|| format!("creating {}", path.display()))
+        })
+        .transpose()?;
+    let mut impulse_count = 0;
     let joint_ids = world.joint_ids();
 
     println!(
-        "robot '{}': {} parts, {} joints (URDF) -> {} actuated DOF",
+        "assembly '{}': {} parts, {} joints, {} velocity DOF",
         robot_name,
         num_parts,
         num_joints_doc,
-        joint_ids.len()
+        world.model().nv
     );
     println!(
         "stepping {} times at dt={:.6}s ({:.2} Hz, total {:.3}s sim time)",
@@ -3500,7 +3526,22 @@ fn simulate_file(
 
     let dt_f32 = dt as f32;
     for s in 1..=steps {
+        let start = world.phyz_state().time;
         world.try_step(dt_f32)?;
+        impulse_count += world.pair_impulses().len();
+        if let Some(writer) = &mut log {
+            for event in world.pair_impulses() {
+                let pair = &pairs[event.pair];
+                let record = serde_json::json!({
+                    "step": s, "a": pair.a, "b": pair.b,
+                    "timeSeconds": start + event.time_in_step,
+                    "approachMetersPerSecond": event.approach_speed,
+                    "normalImpulseNs": event.normal_impulse
+                });
+                serde_json::to_writer(&mut *writer, &record)?;
+                writeln!(writer)?;
+            }
+        }
         if log_every > 0 && (s % log_every == 0 || s == steps) {
             let states = world.get_joint_states();
             let max_speed = states
@@ -3522,6 +3563,15 @@ fn simulate_file(
         }
     }
 
+    if let Some(writer) = &mut log {
+        writer.flush()?;
+    }
+    if !pairs.is_empty() {
+        println!(
+            "body pairs: {}, positive normal impulses: {impulse_count}",
+            pairs.len()
+        );
+    }
     println!("done. final joint states:");
     let states = world.get_joint_states();
     for jid in &joint_ids {
