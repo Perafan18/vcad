@@ -1,7 +1,7 @@
 //! CPU single-environment simulation pipeline.
 
 use vcad_ir::Document;
-use vcad_kernel_physics::PhysicsWorld;
+use vcad_kernel_physics::{ContactPair, PairImpulse, PhysicsWorld};
 
 use crate::error::SimError;
 use crate::{RawState, StepResult};
@@ -13,6 +13,7 @@ use crate::{RawState, StepResult};
 pub struct SimPipeline {
     world: PhysicsWorld,
     doc: Document,
+    pairs: Vec<ContactPair>,
     nv: usize,
 }
 
@@ -21,11 +22,20 @@ impl SimPipeline {
     ///
     /// The document must contain assembly data (instances, joints, ground).
     pub fn from_document(doc: &Document) -> Result<Self, SimError> {
-        let world = PhysicsWorld::from_document(doc)?;
+        Self::from_document_with_contacts(doc, &[])
+    }
+
+    /// Create a CPU pipeline that reinstates these body pairs on every reset.
+    pub fn from_document_with_contacts(
+        doc: &Document,
+        pairs: &[ContactPair],
+    ) -> Result<Self, SimError> {
+        let world = PhysicsWorld::from_document_with_contacts(doc, pairs)?;
         let nv = world.joint_ids().len();
         Ok(Self {
             world,
             doc: doc.clone(),
+            pairs: pairs.to_vec(),
             nv,
         })
     }
@@ -91,9 +101,14 @@ impl SimPipeline {
         }
     }
 
+    /// Body-pair impulses during the last successful step, cleared on reset.
+    pub fn pair_impulses(&self) -> &[PairImpulse] {
+        self.world.pair_impulses()
+    }
+
     /// Reset the simulation to its initial state.
     pub fn reset(&mut self) -> Result<(), SimError> {
-        self.world = PhysicsWorld::from_document(&self.doc)?;
+        self.world = PhysicsWorld::from_document_with_contacts(&self.doc, &self.pairs)?;
         Ok(())
     }
 
@@ -207,6 +222,38 @@ mod tests {
 
         doc.ground_instance_id = Some("base_inst".into());
         doc
+    }
+
+    #[test]
+    fn reset_rebuilds_pairs_and_clears_previous_impulses() {
+        let mut doc = test_document();
+        doc.nodes.get_mut(&2).unwrap().op = CsgOp::Sphere {
+            radius: 5.,
+            segments: 24,
+        };
+        let joint = &mut doc.joints.as_mut().unwrap()[0];
+        joint.parent_anchor = Vec3::new(50., 50., 55.);
+        joint.child_anchor = Vec3::new(0., 0., 0.);
+        joint.kind = JointKind::Slider {
+            axis: Vec3::new(0., 0., 1.),
+            limits: None,
+            effort_limit: None,
+            velocity_limit: None,
+        };
+        let pairs = [ContactPair {
+            a: "arm_inst".into(),
+            b: "base_inst".into(),
+            restitution: 0.,
+            rest_speed: 0.,
+        }];
+        let mut sim = SimPipeline::from_document_with_contacts(&doc, &pairs).unwrap();
+        sim.step(&[0.], 0.001).unwrap();
+        let before = sim.pair_impulses().to_vec();
+        assert_eq!(before.len(), 1);
+        sim.reset().unwrap();
+        assert!(sim.pair_impulses().is_empty());
+        sim.step(&[0.], 0.001).unwrap();
+        assert_eq!(sim.pair_impulses(), before);
     }
 
     #[test]

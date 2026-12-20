@@ -11,6 +11,9 @@ use PhysicsError::MechanismSolve;
 
 pub use vcad_ir::JointDynamics;
 
+mod contacts;
+pub use contacts::{ContactPair, PairImpulse};
+
 #[derive(Clone, Copy)]
 struct Axis {
     q: usize,
@@ -40,12 +43,14 @@ impl Coupling {
 #[derive(Default)]
 pub(super) struct Mechanism {
     links: Vec<Coupling>,
+    pairs: Vec<contacts::Pair>,
+    pub(super) impulses: Vec<PairImpulse>,
     axes: BTreeMap<usize, (Axis, JointDynamics)>,
 }
 
 impl Mechanism {
     pub(super) fn is_active(&self) -> bool {
-        !self.axes.is_empty()
+        !self.axes.is_empty() || !self.pairs.is_empty()
     }
 
     pub(super) fn scale_losses(&mut self, v: usize, scale: f64) {
@@ -199,9 +204,9 @@ impl PhysicsWorld {
         Ok(())
     }
 
-    pub(super) fn solve_mechanism(&mut self, dt: f64) -> Result<(), PhysicsError> {
+    pub(super) fn solve_mechanism(&mut self, dt: f64) -> Result<f64, PhysicsError> {
         if !self.mechanism.is_active() {
-            return Ok(());
+            return Ok(dt);
         }
         // Use the full joint-space inertia, including shared moving parents.
         // A velocity assignment to the follower would lose the back reaction.
@@ -270,13 +275,38 @@ impl PhysicsWorld {
                     row: row.clone(),
                     speed: [0., 0.],
                     max_impulse: dt * p.dry_friction,
+                    impulse: 0.,
                 });
             }
             if let Some(limits) = axis.limits {
                 bounds.push(Bound::travel(row, q[axis.q], limits, dt));
             }
         }
-        solve_bounds(v, &response, bounds)
+        if self.mechanism.pairs.is_empty() {
+            solve_bounds(v, &response, &mut bounds)?;
+            return Ok(dt);
+        }
+        // A passive setting is not required for a contacted axis to have
+        // travel limits. Include those stops in the impulse projection too.
+        for (j, joint) in self.model.joints.iter().enumerate() {
+            let index = self.model.v_offsets[j];
+            if joint.ndof() != 1 || self.mechanism.axes.contains_key(&index) {
+                continue;
+            }
+            if let Some(limits) = joint.limits {
+                let mut row = DVec::zeros(v.len());
+                row[index] = 1.;
+                bounds.push(Bound::travel(row, q[self.model.q_offsets[j]], limits, dt));
+            }
+        }
+        contacts::advance(self, &response, bounds, dt)
+    }
+
+    pub(super) fn check_contact_gaps(&self) -> Result<(), PhysicsError> {
+        for pair in &self.mechanism.pairs {
+            pair.checked_surface(self)?;
+        }
+        Ok(())
     }
 }
 
@@ -313,6 +343,7 @@ struct Bound {
     row: DVec,
     speed: [f64; 2],
     max_impulse: f64,
+    impulse: f64,
 }
 
 impl Bound {
@@ -321,11 +352,12 @@ impl Bound {
             row,
             speed: limits.map(|x| (x - q) / dt),
             max_impulse: f64::INFINITY,
+            impulse: 0.,
         }
     }
 }
 
-fn solve_bounds(v: &mut DVec, response: &DMat, bounds: Vec<Bound>) -> Result<(), PhysicsError> {
+fn solve_bounds(v: &mut DVec, response: &DMat, bounds: &mut [Bound]) -> Result<(), PhysicsError> {
     if bounds.is_empty() {
         return Ok(());
     }
@@ -334,6 +366,10 @@ fn solve_bounds(v: &mut DVec, response: &DMat, bounds: Vec<Bound>) -> Result<(),
     // it should stick, slide, or release a flank when the load reverses.
     let mut rows = Vec::with_capacity(bounds.len());
     for b in bounds {
+        if b.speed[0].is_nan() || b.speed[1].is_nan() || b.speed[0] > b.speed[1] {
+            return Err(MechanismSolve("invalid constraint velocity range"));
+        }
+        b.impulse = 0.;
         let delta = response.mul_vec(&b.row);
         let d = b.row.dot(&delta);
         if !d.is_finite() {
@@ -347,19 +383,19 @@ fn solve_bounds(v: &mut DVec, response: &DMat, bounds: Vec<Bound>) -> Result<(),
             }
             continue;
         }
-        rows.push((b, delta, d, 0.));
+        rows.push((b, delta, d));
     }
     for _ in 0..64 {
         let mut change: f64 = 0.;
-        for (b, delta, d, previous) in &mut rows {
-            let free = b.row.dot(v) - *d * *previous;
+        for (b, delta, d) in &mut rows {
+            let free = b.row.dot(v) - *d * b.impulse;
             let target = free.clamp(b.speed[0], b.speed[1]);
             let impulse = ((target - free) / *d).clamp(-b.max_impulse, b.max_impulse);
-            let step = impulse - *previous;
+            let step = impulse - b.impulse;
             if !step.is_finite() {
                 return Err(MechanismSolve("non-finite bound impulse"));
             }
-            *previous = impulse;
+            b.impulse = impulse;
             for i in 0..v.len() {
                 v[i] += delta[i] * step;
                 change = change.max((delta[i] * step).abs());
@@ -385,7 +421,7 @@ mod tests {
             |position| Bound::travel(DVec::from_vec(vec![1.]), 0., [position, position], 0.001);
         let mut v = DVec::zeros(1);
         let err =
-            solve_bounds(&mut v, &DMat::identity(1), vec![stop(0.), stop(0.001)]).unwrap_err();
+            solve_bounds(&mut v, &DMat::identity(1), &mut [stop(0.), stop(0.001)]).unwrap_err();
         assert!(err.to_string().contains("did not converge"));
     }
 }

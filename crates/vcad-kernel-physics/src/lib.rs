@@ -57,6 +57,6 @@ pub use gym::{
     StepInfo, StepResult, TerminationConfig,
 };
 pub use world::{
-    ContactState, GainWarning, GroundConfig, JointDynamics, JointState, PhysicsWorld,
-    GAIN_STABILITY_LIMIT,
+    ContactPair, ContactState, GainWarning, GroundConfig, JointDynamics, JointState, PairImpulse,
+    PhysicsWorld, GAIN_STABILITY_LIMIT,
 };

@@ -1,7 +1,7 @@
 //! Physics world management using phyz.
 
 mod mechanism;
-pub use mechanism::JointDynamics;
+pub use mechanism::{ContactPair, JointDynamics, PairImpulse};
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -844,16 +844,20 @@ impl PhysicsWorld {
         }
         // Only mechanisms can fail after the free/contact step. Keep the
         // ordinary path free of state and sensor snapshots.
-        let checkpoint = self
-            .mechanism
-            .is_active()
-            .then(|| (self.state.clone(), self.body_contacts.clone()));
+        let checkpoint = self.mechanism.is_active().then(|| {
+            (
+                self.state.clone(),
+                self.body_contacts.clone(),
+                std::mem::take(&mut self.mechanism.impulses),
+            )
+        });
         let original_dt = std::mem::replace(&mut self.model.dt, f64::from(dt));
         let result = self.advance();
         self.model.dt = original_dt;
-        if let (Err(_), Some((state, contacts))) = (&result, checkpoint) {
+        if let (Err(_), Some((state, contacts, impulses))) = (&result, checkpoint) {
             self.state = state;
             self.body_contacts = contacts;
+            self.mechanism.impulses = impulses;
         }
         result
     }
@@ -966,18 +970,13 @@ impl PhysicsWorld {
             }
 
             // Project the actual post-contact velocity before integrating q.
-            self.solve_mechanism(dt)?;
-
-            // Velocity is already updated; integrate positions only. Do NOT
-            // hand-roll `q += v·dt` here: q and v use different
-            // parameterisations for ball joints (exp-coords vs body angular
-            // velocity — composition, not addition) and for Free
-            // (floating-base) joints (q is [pos, rot] while v is [angular,
-            // linear], so a flat elementwise add integrates angular velocity
-            // into *position*). phyz's `semi_implicit_euler` is the single
-            // place that knows the mapping.
+            // Body-pair impulses may have advanced scalar coordinates to
+            // intermediate times of impact. Use phyz's integrator for the
+            // remaining interval, including the ordinary full-step path.
+            let remaining = self.solve_mechanism(dt)?;
+            self.state.time += dt - remaining;
             let zero_qdd = vec![0.0; nv];
-            phyz::rigid::semi_implicit_euler(&self.model, &mut self.state, &zero_qdd, dt);
+            phyz::rigid::semi_implicit_euler(&self.model, &mut self.state, &zero_qdd, remaining);
 
             if self.mechanism.is_active()
                 && !self
@@ -999,6 +998,7 @@ impl PhysicsWorld {
             // joints had moved. This also caches the spatial velocities that
             // base-velocity observations read.
             self.refresh_kinematics();
+            self.check_contact_gaps()?;
         }
 
         Ok(())

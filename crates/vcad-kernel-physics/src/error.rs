@@ -34,6 +34,10 @@ pub enum PhysicsError {
     #[error("Invalid joint configuration: {0}")]
     InvalidJoint(String),
 
+    /// Invalid, ambiguous or unsupported body pair in a CPU mechanism.
+    #[error("Invalid contact pair: {0}")]
+    InvalidContactPair(String),
+
     /// Invalid coefficient for contact with the ground plane.
     #[error("Ground friction must be finite and nonnegative, got {0}")]
     InvalidGroundFriction(f64),
